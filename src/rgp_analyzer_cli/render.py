@@ -12,6 +12,7 @@ from .render_focus_compare import render_compare_shader_focus_payload
 from .render_regions import render_compare_region_focus_payload, render_region_focus_payload
 from .sqtt_stitch import render_stitched_hotspots
 from .tinygrad_support.isa_map import render_dispatch_isa_map
+from .trace_quality import render_trace_quality
 
 
 def _fmt_float(value: Any) -> str:
@@ -62,8 +63,18 @@ def render_resource_payload(items: list[dict[str, Any]]) -> str:
         lines.append(
             f"  code_object[{item['index']}] entry_point={item.get('entry_point')} "
             f"vgpr={item.get('vgpr_count')} sgpr={item.get('sgpr_count')} "
-            f"lds={item.get('lds_size')} scratch={item.get('scratch_memory_size')}"
+            f"lds={item.get('lds_size')} scratch={item.get('scratch_memory_size')} "
+            f"source={item.get('metadata_source')}"
         )
+        stages = item.get("stages") or []
+        for stage in stages:
+            lines.append(
+                f"    stage={stage.get('hardware_stage')} api={stage.get('api_stage')} "
+                f"entry={stage.get('entry_point')} vgpr={stage.get('vgpr_count')} "
+                f"sgpr={stage.get('sgpr_count')} lds={stage.get('lds_size')} "
+                f"scratch={stage.get('scratch_memory_size')} "
+                f"wavefront={stage.get('wavefront_size')}"
+            )
     return "\n".join(lines)
 
 

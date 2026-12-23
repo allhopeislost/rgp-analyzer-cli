@@ -263,8 +263,48 @@ def generate_advice(report: dict[str, Any]) -> list[str]:
     else:
         advice.append(f"The capture contains {sqtt['data_chunk_count']} SQTT streams with {sqtt['total_trace_bytes']} bytes of trace payload.")
 
-    if "SPM_DB" not in counts:
-        advice.append("No SPM_DB chunk was found.")
+    spm = report.get("spm") or {}
+    derived_chunks = spm.get("derived_chunks") or []
+    raw_chunks = spm.get("raw_chunks") or []
+    if not derived_chunks and not raw_chunks:
+        advice.append("No SPM data (SPM_DB or DERIVED_SPM_DB) was found.")
+    else:
+        if raw_chunks:
+            advice.append("Raw SPM_DB is present; values are 16-bit hardware event counts.")
+        if derived_chunks:
+            derived = derived_chunks[0]
+            timestamps = derived.get("timestamps") or {}
+            advice.append(
+                "DERIVED_SPM_DB is present: "
+                f"{len(derived.get('counters', []))} counters, "
+                f"{len(derived.get('components', []))} components, "
+                f"{timestamps.get('count')} samples, "
+                f"interval={derived.get('sampling_interval_sclk')} sclk. "
+                "Values are GPU-global, not per draw or shader."
+            )
+            if derived.get("status") != "ok":
+                advice.append(f"DERIVED_SPM_DB status is {derived.get('status')}: {derived.get('issues')}")
+            all_zero = [
+                counter.get("name")
+                for counter in derived.get("counters", [])
+                if (counter.get("stats") or {}).get("all_zero")
+            ]
+            if all_zero:
+                advice.append(
+                    "SPM counters with all-zero samples (ambiguous; the format has no "
+                    "collected flag): " + ", ".join(str(name) for name in all_zero)
+                )
+            constant = [
+                counter.get("name")
+                for counter in derived.get("counters", [])
+                if (counter.get("stats") or {}).get("constant")
+                and not (counter.get("stats") or {}).get("all_zero")
+            ]
+            if constant:
+                advice.append(
+                    "SPM counters with a constant non-zero value (valid but uninformative "
+                    "for variance): " + ", ".join(str(name) for name in constant)
+                )
 
     if code_objects["record_count"] == 0:
         advice.append("No code object records were parsed.")

@@ -311,6 +311,135 @@ PYTHONPATH=src python3 -m rgp_analyzer_cli metrics-doc --format report
 - `units`: line numbers
 - `meaning`: Source lines most likely related to the current runtime bottleneck or delta.
 
+## SPM Metrics
+
+### `spm.status`
+
+- `kind`: enum
+- `source`: `.rgp` chunk table (`SPM_DB`, `DERIVED_SPM_DB`)
+- `units`: level
+- `values`: missing, raw_present, derived_present
+- `meaning`: Which SPM representation the capture actually contains. RADV writes derived SPM for gfx10+.
+
+### `spm.scope`
+
+- `kind`: scope
+- `source`: RGP SPM chunk + Mesa derived-trace semantics
+- `units`: scope label
+- `values`: gpu_global
+- `meaning`: SPM samples are GPU-global. They do not identify a draw, pipeline or shader.
+
+### `spm.sampling_interval_sclk`
+
+- `kind`: static
+- `source`: SPM chunk header
+- `units`: shader clock cycles
+- `meaning`: Programmed SPM sample interval. The measured timestamp delta is reported separately.
+
+### `spm.timestamps.*`
+
+- `kind`: dynamic
+- `source`: SPM chunk timestamp table
+- `units`: GPU timestamp ticks (frequency from `ASIC_INFO.gpu_timestamp_frequency`)
+- `meaning`: Sample window, monotonicity and median sample spacing. Used to derive bytes/second.
+
+### `spm.counters[].stats.mean / min / max / trimmed_mean`
+
+- `kind`: derived
+- `source`: Mesa `DERIVED_SPM_DB` values
+- `units`: counter unit (`percent`, `cycles`, `bytes`, `items`)
+- `meaning`: Arithmetic sample mean over decoded samples (`mean_kind=arithmetic_sample_mean`). `trimmed_mean` excludes leading zero samples by index and is not a proven steady state.
+
+### `spm.counters[].has_finite_samples / all_zero / constant`
+
+- `kind`: quality
+- `source`: SPM value series
+- `units`: boolean
+- `meaning`: Separate sample-presence, all-zero and constant-value facts. A zero sample is a valid sample value; the format carries no collected flag.
+
+### `spm.counters[].collection_status`
+
+- `kind`: quality
+- `source`: SPM value series
+- `units`: enum
+- `values`: unknown
+- `meaning`: Whether the format proves the counter was collected. The derived SPM format does not carry a collected flag.
+
+### `spm.unusable_counters[].category`
+
+- `kind`: quality
+- `source`: SPM values + static stage metadata
+- `units`: enum
+- `values`: ambiguous_zero, not_applicable, no_finite_samples
+- `meaning`: Why a counter cannot be used as evidence. `ambiguous_zero` means all-zero without a collected flag; it is not proof of a zero measurement or a missing source. `not_applicable` requires independent verified feature/instruction/workload evidence. Zero ray-tracing stages in code-object metadata is not sufficient, because Vulkan `rayQuery` can be used inside fragment/compute shaders.
+
+### `spm.counters[].rate_mean / rate_total / rate_method / rate_validity`
+
+- `kind`: derived
+- `source`: counter values + per-interval timestamp deltas
+- `units`: bytes/second or cycles/second
+- `meaning`: Per-interval value divided by actual elapsed time when timestamps are valid; otherwise explicitly approximate or unavailable. Includes cache effects as defined by the counter; not DRAM bandwidth.
+
+### `spm.timestamps.valid_for_rates`
+
+- `kind`: quality
+- `source`: SPM timestamp table
+- `units`: boolean
+- `meaning`: False for non-monotonic, duplicate or missing timestamps; rates and coverage are then not treated as valid time-series facts.
+
+## Trace-Quality Metrics
+
+### `submit.classification`
+
+- `kind`: heuristic
+- `source`: queue events + code-object/SQTT sizes + PRESENT frame match
+- `units`: enum
+- `values`: main_frame_candidate, driver_indexed_frame_candidate, gpu_work_candidate, startup_or_upload_candidate
+- `meaning`: Capture-shape candidate classification. It is not a driver frame marker. `driver_indexed_frame_candidate` requires a PRESENT event whose frame index matches the submit.
+
+### `sqtt.traced_shader_engines / missing_active_shader_engines`
+
+- `kind`: dynamic
+- `source`: `SQTT_DESC` streams + `ASIC_INFO.cu_mask`
+- `units`: shader-engine indices
+- `meaning`: Which active shader engines have a trace stream. Missing active SEs are a coverage gap. Engine coverage does not imply CU/WGP coverage.
+
+### `sqtt.cu_wgp_coverage`
+
+- `kind`: coverage
+- `source`: `SQTT_DESC.compute_unit_index` + Mesa `ac_sqtt.c` trace mask
+- `units`: coverage label
+- `meaning`: Mesa programs `WGP_SEL(active_cu/2)` and `SIMD_SEL(0)`, so each SE stream traces a WGP/SIMD subset, not all CUs or WGPs.
+
+### `sqtt.native_decode.pc_stitching.status`
+
+- `kind`: quality
+- `source`: code-object load results + `pc_coverage` resolved `.text` ranges
+- `units`: enum
+- `values`: unavailable, partial, unvalidated, validated, unknown
+- `meaning`: Explicit evidence-based PC-stitching status. `validated` requires at least one observed instruction record to resolve to a registered code object's executable `.text` range; a nonzero raw address with `code_object_id == 0` is not validation. It is never inferred from zero load failures alone. `pc_coverage` also reports observed-hotspot coverage separately from full-stream representation because `--hotspot-limit` truncates the hotspot list.
+
+### `sqtt.native_decode.category_mix / wave_state_mix`
+
+- `kind`: dynamic
+- `source`: ROCm thread-trace decoder
+- `units`: ratio
+- `meaning`: Instruction-category and wave-state shares over decoded records from the traced WGP/SIMD subset. Not wall-time fractions, not total GPU instructions, not per draw or per shader.
+
+### `code_objects.per_stage_resources`
+
+- `kind`: static
+- `source`: `NT_AMDGPU_METADATA` MessagePack note
+- `units`: registers / bytes / lanes
+- `meaning`: Per hardware stage VGPR, SGPR, LDS, scratch and wavefront size. Static facts, not runtime occupancy.
+
+### `markers.timestamps_available`
+
+- `kind`: capability
+- `source`: SQTT marker scanner
+- `units`: boolean
+- `meaning`: False means markers are decoded in packet order only; exact barrier-to-SPM sample attribution is not available.
+
 ## Current Public-Path Limits
 
 ### `active_lane_count`

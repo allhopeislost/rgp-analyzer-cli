@@ -1,5 +1,15 @@
 #include <rocprofiler-sdk/experimental/thread_trace.h>
-#include <rocprofiler-sdk/rocprofiler.h>
+// Only the status helpers are needed from the SDK. Including the umbrella
+// <rocprofiler-sdk/rocprofiler.h> drags in the HIP, HSA and roctx header trees,
+// which are not required to decode an .rgp trace. Declare the two helpers
+// directly so the helper builds against a minimal pinned SDK header set.
+#include <rocprofiler-sdk/fwd.h>
+
+extern "C" const char*
+rocprofiler_get_status_name(rocprofiler_status_t status) ROCPROFILER_API;
+
+extern "C" const char*
+rocprofiler_get_status_string(rocprofiler_status_t status) ROCPROFILER_API;
 
 #include <algorithm>
 #include <cstdint>
@@ -56,6 +66,11 @@ struct StreamSummary {
     uint64_t perf_events = 0;
     uint64_t shaderdata_records = 0;
     uint64_t realtime_records = 0;
+    int64_t realtime_min_shader_clock = 0;
+    int64_t realtime_max_shader_clock = 0;
+    uint64_t realtime_min_clock = 0;
+    uint64_t realtime_max_clock = 0;
+    bool realtime_initialized = false;
     uint64_t occupancy_max_active = 0;
     int64_t occupancy_begin_time = 0;
     int64_t occupancy_end_time = 0;
@@ -260,7 +275,25 @@ void decode_callback(rocprofiler_thread_trace_decoder_record_type_t record_type_
             break;
         }
         case ROCPROFILER_THREAD_TRACE_DECODER_RECORD_REALTIME: {
+            auto* events = static_cast<rocprofiler_thread_trace_decoder_realtime_t*>(trace_events);
             summary.realtime_records += trace_size;
+            for(uint64_t i = 0; i < trace_size; ++i) {
+                const auto& event = events[i];
+                if(!summary.realtime_initialized) {
+                    summary.realtime_min_shader_clock = event.shader_clock;
+                    summary.realtime_max_shader_clock = event.shader_clock;
+                    summary.realtime_min_clock = event.realtime_clock;
+                    summary.realtime_max_clock = event.realtime_clock;
+                    summary.realtime_initialized = true;
+                } else {
+                    summary.realtime_min_shader_clock =
+                        std::min(summary.realtime_min_shader_clock, event.shader_clock);
+                    summary.realtime_max_shader_clock =
+                        std::max(summary.realtime_max_shader_clock, event.shader_clock);
+                    summary.realtime_min_clock = std::min(summary.realtime_min_clock, event.realtime_clock);
+                    summary.realtime_max_clock = std::max(summary.realtime_max_clock, event.realtime_clock);
+                }
+            }
             break;
         }
         case ROCPROFILER_THREAD_TRACE_DECODER_RECORD_RT_FREQUENCY: {
@@ -298,6 +331,12 @@ std::string format_summary_text(const std::vector<CodeObjectInput>& code_objects
             << " max_active=" << summary.occupancy_max_active
             << " perf_events=" << summary.perf_events << " shaderdata=" << summary.shaderdata_records
             << " realtime=" << summary.realtime_records << "\n";
+        if(summary.realtime_initialized) {
+            out << "    realtime_window shader_clock=" << summary.realtime_min_shader_clock
+                << ".." << summary.realtime_max_shader_clock
+                << " realtime_clock=" << summary.realtime_min_clock
+                << ".." << summary.realtime_max_clock << "\n";
+        }
         out << "    categories=";
         bool first = true;
         for(const auto& item : summary.category_counts) {
@@ -391,6 +430,11 @@ std::string format_summary_json(const std::vector<CodeObjectInput>& code_objects
         out << "      \"perf_events\": " << summary.perf_events << ",\n";
         out << "      \"shaderdata_records\": " << summary.shaderdata_records << ",\n";
         out << "      \"realtime_records\": " << summary.realtime_records << ",\n";
+        out << "      \"realtime_initialized\": " << (summary.realtime_initialized ? "true" : "false") << ",\n";
+        out << "      \"realtime_min_shader_clock\": " << summary.realtime_min_shader_clock << ",\n";
+        out << "      \"realtime_max_shader_clock\": " << summary.realtime_max_shader_clock << ",\n";
+        out << "      \"realtime_min_clock\": " << summary.realtime_min_clock << ",\n";
+        out << "      \"realtime_max_clock\": " << summary.realtime_max_clock << ",\n";
         out << "      \"category_counts\": {";
         bool first = true;
         for(const auto& item : summary.category_counts) {

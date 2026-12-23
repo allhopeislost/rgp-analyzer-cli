@@ -23,6 +23,7 @@ from .render import (
     render_region_focus_payload,
     render_shader_focus_payload,
     render_stitch_report,
+    render_trace_quality,
     render_triage_payload,
 )
 from .services import (
@@ -36,12 +37,13 @@ from .services import (
     resource_payload,
     shader_focus_payload,
     stitch_payload,
+    trace_quality_payload,
     triage_payload,
 )
 
 
 def _json_output(payload: object) -> int:
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    print(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False))
     return 0
 
 
@@ -56,6 +58,17 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect_parser = subparsers.add_parser("inspect")
     add_capture(inspect_parser)
     inspect_parser.add_argument("--limit", type=int, default=10)
+
+    trace_quality_parser = subparsers.add_parser("trace-quality")
+    add_capture(trace_quality_parser)
+    trace_quality_parser.add_argument("--decode", action="store_true")
+    trace_quality_parser.add_argument("--build-helper", action="store_true")
+    trace_quality_parser.add_argument("--helper", type=Path, default=None)
+    trace_quality_parser.add_argument("--decoder-lib-dir", type=Path, default=None)
+    trace_quality_parser.add_argument("--stream-limit", type=int, default=0)
+    trace_quality_parser.add_argument("--hotspot-limit", type=int, default=8)
+    trace_quality_parser.add_argument("--limit", type=int, default=64)
+    trace_quality_parser.add_argument("--no-cache", action="store_true")
 
     stitch_parser = subparsers.add_parser("stitch-report")
     add_capture(stitch_parser)
@@ -324,6 +337,25 @@ def main() -> int:
         if args.as_json:
             return _json_output(payload)
         print(render_inspect(session.report, limit=args.limit))
+        return 0
+
+    if args.command == "trace-quality":
+        payload = trace_quality_payload(
+            session,
+            decode=args.decode,
+            options=DecodeOptions(
+                stream_limit=args.stream_limit,
+                hotspot_limit=args.hotspot_limit,
+                build_helper=args.build_helper,
+                helper=args.helper,
+                decoder_lib_dir=args.decoder_lib_dir,
+                use_cache=not args.no_cache,
+            ),
+            limit=args.limit,
+        )
+        if args.as_json:
+            return _json_output(payload)
+        print(render_trace_quality(payload))
         return 0
 
     if args.command == "stitch-report":

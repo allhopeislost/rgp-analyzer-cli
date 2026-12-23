@@ -10,6 +10,7 @@ from .decode_bridge import build_stitch_model, collect_code_object_records
 from .native_decode import default_decoder_lib_dir, repo_root as decode_repo_root, resolve_helper_path, run_decode_helper
 from .parser import materialize_code_object_payload
 from .resource_metadata import extract_resource_metadata
+from .spm import summarize_spm
 from .analyze import summarize_isa_text
 from .marker_scan import scan_general_api_markers, scan_markers, summarize_general_api_markers, summarize_markers
 from .tinygrad_support.isa_map import map_dispatch_spans_to_isa, map_tinygrad_packets_to_isa
@@ -115,6 +116,7 @@ def _triage_signals(
             "tinygrad_isa_map": tinygrad_map,
             "dispatch_isa_map": dispatch_isa_map,
         },
+        "spm_signals": summarize_spm(report),
     }
 
 

@@ -72,6 +72,45 @@ def render_inspect(report: dict[str, Any], limit: int = 10) -> str:
         ]
     )
 
+    asic = report.get("asic_info") or {}
+    if asic:
+        lines.extend(
+            [
+                "",
+                "asic:",
+                f"  gpu_name: {asic.get('gpu_name')}",
+                f"  gfxip: {asic.get('gfxip_name')}",
+                f"  active_shader_engines: {asic.get('active_shader_engines')}",
+                f"  active_compute_units: {asic.get('active_compute_unit_count')}",
+                f"  trace_shader_core_clock_hz: {asic.get('trace_shader_core_clock_hz')}",
+                f"  gpu_timestamp_frequency_hz: {asic.get('gpu_timestamp_frequency_hz')}",
+            ]
+        )
+
+    spm = report.get("spm") or {}
+    derived_chunks = spm.get("derived_chunks") or []
+    raw_chunks = spm.get("raw_chunks") or []
+    lines.extend(["", "spm:"])
+    lines.append(f"  raw_present: {bool(raw_chunks)}")
+    lines.append(f"  derived_present: {bool(derived_chunks)}")
+    if derived_chunks:
+        derived = derived_chunks[0]
+        timestamps = derived.get("timestamps") or {}
+        lines.append(f"  status: {derived.get('status')}")
+        lines.append(f"  samples: {timestamps.get('count')}")
+        lines.append(f"  sampling_interval_sclk: {derived.get('sampling_interval_sclk')}")
+        lines.append(f"  timestamp_span_ns: {timestamps.get('span_ns')}")
+        lines.append(f"  groups: {[group.get('name') for group in derived.get('groups', [])]}")
+        lines.append(f"  counters: {len(derived.get('counters', []))}")
+        lines.append(f"  components: {len(derived.get('components', []))}")
+        lines.append("  scope: gpu_global (not per draw or shader)")
+        for counter in derived.get("counters", []):
+            stats = counter.get("stats") or {}
+            lines.append(
+                f"    {counter.get('name')} [{counter.get('unit')}] "
+                f"mean={stats.get('mean')} min={stats.get('min')} max={stats.get('max')}"
+            )
+
     lines.extend(["", "notes:"])
     for item in generate_advice(report):
         lines.append(f"  - {item}")

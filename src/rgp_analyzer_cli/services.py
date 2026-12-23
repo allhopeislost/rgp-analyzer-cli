@@ -7,7 +7,13 @@ import re
 from .analyze import chunk_counts, flattened_events, generate_advice
 from .cache import load_json_cache, store_json_cache
 from .decode_bridge import build_stitch_model
-from .native_decode import default_decoder_lib_dir, repo_root as decode_repo_root, resolve_helper_path, run_decode_helper
+from .native_decode import (
+    decode_cache_signature,
+    default_decoder_lib_dir,
+    repo_root as decode_repo_root,
+    resolve_helper_path,
+    run_decode_helper,
+)
 from .parser import parse_rgp
 from .resource_metadata import extract_resource_metadata
 from .shader_triage import shader_triage
@@ -18,6 +24,7 @@ from .tinygrad_support.isa_map import map_dispatch_spans_to_isa
 from .capture_compare import compare_triage_payloads
 
 from .models import CaptureSession, CompareOptions, DecodeOptions, DispatchIsaOptions, ShaderFocusOptions, TriageOptions
+from .trace_quality import build_trace_quality
 
 
 _TEMP_DECODE_DIR_RE = re.compile(r"/tmp/rgp-analyzer-decode-[^/]+")
@@ -39,15 +46,30 @@ def load_capture(path: Path) -> CaptureSession:
 
 def inspect_payload(session: CaptureSession) -> dict[str, Any]:
     report = session.report
+    derived_chunks = (report.get("spm") or {}).get("derived_chunks") or []
+    raw_chunks = (report.get("spm") or {}).get("raw_chunks") or []
     return {
         "file": str(session.path),
         "header": report["header"],
         "size_bytes": report["size_bytes"],
         "chunk_counts": chunk_counts(report),
+        "chunk_issues": report.get("chunk_issues", []),
+        "asic": report.get("asic_info"),
+        "api": report.get("api_info"),
         "event_count": len(flattened_events(report)),
         "code_object_record_count": sum(len(chunk["records"]) for chunk in report["code_object_databases"]),
         "sqtt_desc_count": len(report["sqtt_descs"]),
         "sqtt_data_chunk_count": len(report["sqtt_data_chunks"]),
+        "spm": {
+            "raw_present": bool(raw_chunks),
+            "derived_present": bool(derived_chunks),
+            "derived_status": derived_chunks[0].get("status") if derived_chunks else None,
+            "sample_count": (
+                (derived_chunks[0].get("timestamps") or {}).get("count") if derived_chunks else None
+            ),
+            "counter_count": len(derived_chunks[0].get("counters", [])) if derived_chunks else 0,
+            "scope": "gpu_global",
+        },
         "advice": generate_advice(report),
     }
 
@@ -56,20 +78,44 @@ def stitch_payload(session: CaptureSession) -> dict[str, Any]:
     return build_stitch_model(session.report)
 
 
+def trace_quality_payload(
+    session: CaptureSession,
+    *,
+    decode: bool = False,
+    options: DecodeOptions | None = None,
+    limit: int = 64,
+) -> dict[str, Any]:
+    decode_json = None
+    if decode:
+        decode_json = decode_payload(
+            session,
+            options
+            or DecodeOptions(stream_limit=0, hotspot_limit=8, use_cache=True),
+        )
+    return build_trace_quality(session.report, decode_payload=decode_json, limit=limit)
+
+
 def resource_payload(session: CaptureSession, *, limit: int = 10, tool: str | None = None) -> list[dict[str, Any]]:
     return extract_resource_metadata(session.report, limit=limit, tool=tool)
 
 
 def decode_payload(session: CaptureSession, options: DecodeOptions) -> dict[str, Any]:
+    decoder_lib_dir = options.decoder_lib_dir or default_decoder_lib_dir()
+    helper_candidate = options.helper or (
+        decode_repo_root() / "native" / "rocm_sqtt_decoder_helper" / "build" / "rocm-sqtt-decoder-helper"
+    )
+    signature = decode_cache_signature(helper_candidate, decoder_lib_dir)
     if options.use_cache:
-        cached = load_json_cache(command="decode-sqtt", capture=session.path, options=options)
+        cached = load_json_cache(
+            command="decode-sqtt", capture=session.path, options=options, signature=signature
+        )
         if isinstance(cached, dict):
             return cached
     resolved_helper = resolve_helper_path(decode_repo_root(), options.helper, options.build_helper)
     result = run_decode_helper(
         session.report,
         helper=resolved_helper,
-        decoder_lib_dir=options.decoder_lib_dir or default_decoder_lib_dir(),
+        decoder_lib_dir=decoder_lib_dir,
         stream_limit=options.stream_limit,
         hotspot_limit=options.hotspot_limit,
         strict=options.strict,
@@ -78,7 +124,13 @@ def decode_payload(session: CaptureSession, options: DecodeOptions) -> dict[str,
     )
     payload = _sanitize_decode_payload(result["json"] or {})
     if options.use_cache:
-        store_json_cache(command="decode-sqtt", capture=session.path, options=options, payload=payload)
+        store_json_cache(
+            command="decode-sqtt",
+            capture=session.path,
+            options=options,
+            payload=payload,
+            signature=signature,
+        )
     return payload
 
 

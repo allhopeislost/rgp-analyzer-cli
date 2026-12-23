@@ -5,6 +5,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from .spm import parse_derived_spm_db_chunk, parse_spm_db_chunk
+
 
 SQTT_FILE_MAGIC_NUMBER = 0x50303042
 
@@ -78,6 +80,8 @@ class ChunkHeader:
     major_version: int
     minor_version: int
     size_in_bytes: int
+    end_offset: int = 0
+    truncated: bool = False
 
 
 def _read_c_string(raw: bytes) -> str:
@@ -220,6 +224,7 @@ def _parse_elf(code: bytes) -> dict[str, Any]:
             cursor += 12
             name_blob = _read_pascal_blob(note_blob, cursor, namesz)
             cursor += (namesz + 3) & ~3
+            desc_offset = cursor
             desc_blob = _read_pascal_blob(note_blob, cursor, descsz)
             cursor += (descsz + 3) & ~3
             notes.append(
@@ -227,6 +232,7 @@ def _parse_elf(code: bytes) -> dict[str, Any]:
                     "name": _read_c_string(name_blob),
                     "type": note_type,
                     "desc_size": len(desc_blob),
+                    "desc_offset": section["offset"] + desc_offset,
                 }
             )
             if len(notes) >= 32:
@@ -378,7 +384,14 @@ def _parse_queue_event_timings(blob: bytes, chunk: ChunkHeader) -> dict[str, Any
                 "cpu_timestamp": cpu_timestamp,
                 "gpu_timestamp_0": gpu_timestamp_0,
                 "gpu_timestamp_1": gpu_timestamp_1,
-                "gpu_duration": gpu_timestamp_1 - gpu_timestamp_0,
+                "gpu_duration": (
+                    gpu_timestamp_1 - gpu_timestamp_0
+                    if event_type == 0 and gpu_timestamp_1 >= gpu_timestamp_0
+                    else 0
+                ),
+                "gpu_duration_available": bool(
+                    event_type == 0 and gpu_timestamp_1 >= gpu_timestamp_0
+                ),
             }
         )
         cursor += 56
@@ -534,11 +547,348 @@ def _parse_sqtt_data(blob: bytes, chunk: ChunkHeader) -> dict[str, Any]:
     }
 
 
+GFXIP_LEVEL_NAMES = {
+    0x0: "NONE",
+    0x1: "GFXIP_6",
+    0x2: "GFXIP_7",
+    0x3: "GFXIP_8",
+    0x4: "GFXIP_8_1",
+    0x5: "GFXIP_9",
+    0x7: "GFXIP_10_1",
+    0x9: "GFXIP_10_3",
+    0xC: "GFXIP_11_0",
+    0xD: "GFXIP_11_5",
+    0x10: "GFXIP_12",
+    0x11: "GFXIP_11_7",
+}
+
+GPU_TYPE_NAMES = {
+    0: "UNKNOWN",
+    1: "INTEGRATED",
+    2: "DISCRETE",
+    3: "VIRTUAL",
+}
+
+MEMORY_TYPE_NAMES = {
+    0: "UNKNOWN",
+    1: "DDR",
+    2: "DDR2",
+    3: "DDR3",
+    4: "DDR4",
+    5: "DDR5",
+    0x10: "GDDR3",
+    0x11: "GDDR4",
+    0x12: "GDDR5",
+    0x13: "GDDR6",
+    0x20: "HBM",
+    0x21: "HBM2",
+    0x22: "HBM3",
+    0x30: "LPDDR4",
+    0x31: "LPDDR5",
+}
+
+API_TYPE_NAMES = {
+    0: "DIRECTX_12",
+    1: "VULKAN",
+    2: "GENERIC",
+    3: "OPENCL",
+}
+
+PROFILING_MODE_NAMES = {
+    0: "PRESENT",
+    1: "USER_MARKERS",
+    2: "INDEX",
+    3: "TAG",
+}
+
+INSTRUCTION_TRACE_MODE_NAMES = {
+    0: "DISABLED",
+    1: "FULL_FRAME",
+    2: "API_PSO",
+}
+
+
+def _parse_asic_info(blob: bytes, chunk: ChunkHeader) -> dict[str, Any]:
+    """Parse the 768-byte ASIC_INFO chunk (Mesa major 0, minor 5).
+
+    The chunk is parsed field by field with explicit bounds checks. A short
+    chunk returns the fields that fit plus ``truncated=True`` instead of
+    raising, so a damaged capture still yields a usable identity block.
+    """
+
+    expected_size = 768
+    body = chunk.offset + 16
+    available = max(0, min(chunk.size_in_bytes, len(blob) - chunk.offset) - 16)
+    result: dict[str, Any] = {
+        "chunk_offset": chunk.offset,
+        "chunk_size": chunk.size_in_bytes,
+        "truncated": chunk.size_in_bytes < expected_size or available < expected_size - 16,
+        "expected_size": expected_size,
+    }
+    if available < 8:
+        result["error"] = "ASIC_INFO body truncated before flags"
+        return result
+
+    cursor = body
+    flags = struct.unpack_from("<Q", blob, cursor)[0]
+    cursor += 8
+    result["flags"] = flags
+    result["sc_packer_numbering"] = bool(flags & 0x1)
+    result["ps1_event_tokens_enabled"] = bool(flags & 0x2)
+
+    if cursor + 16 > body + available:
+        result["error"] = "ASIC_INFO truncated before clocks"
+        return result
+    trace_shader_core_clock, trace_memory_clock = struct.unpack_from("<QQ", blob, cursor)
+    cursor += 16
+    result["trace_shader_core_clock_hz"] = trace_shader_core_clock
+    result["trace_memory_clock_hz"] = trace_memory_clock
+
+    int_fields = [
+        "device_id",
+        "device_revision_id",
+        "vgprs_per_simd",
+        "sgprs_per_simd",
+        "shader_engines",
+        "compute_unit_per_shader_engine",
+        "simd_per_compute_unit",
+        "wavefronts_per_simd",
+        "minimum_vgpr_alloc",
+        "vgpr_alloc_granularity",
+        "minimum_sgpr_alloc",
+        "sgpr_alloc_granularity",
+        "hardware_contexts",
+        "gpu_type",
+        "gfxip_level",
+        "gpu_index",
+        "gds_size",
+        "gds_per_shader_engine",
+        "ce_ram_size",
+        "ce_ram_size_graphics",
+        "ce_ram_size_compute",
+        "max_number_of_dedicated_cus",
+    ]
+    if cursor + len(int_fields) * 4 > body + available:
+        result["error"] = "ASIC_INFO truncated in integer fields"
+        return result
+    values = struct.unpack_from(f"<{len(int_fields)}i", blob, cursor)
+    cursor += len(int_fields) * 4
+    for name, value in zip(int_fields, values):
+        result[name] = value
+    result["gpu_type_name"] = GPU_TYPE_NAMES.get(result["gpu_type"], f"UNKNOWN_{result['gpu_type']}")
+    result["gfxip_name"] = GFXIP_LEVEL_NAMES.get(
+        result["gfxip_level"], f"UNKNOWN_{result['gfxip_level']}"
+    )
+
+    if cursor + 8 > body + available:
+        result["error"] = "ASIC_INFO truncated before VRAM size"
+        return result
+    vram_size = struct.unpack_from("<q", blob, cursor)[0]
+    cursor += 8
+    result["vram_size_bytes"] = vram_size
+
+    if cursor + 16 > body + available:
+        result["error"] = "ASIC_INFO truncated before cache sizes"
+        return result
+    vram_bus_width, l2_cache_size, l1_cache_size, lds_size = struct.unpack_from(
+        "<4i", blob, cursor
+    )
+    cursor += 16
+    result.update(
+        {
+            "vram_bus_width_bits": vram_bus_width,
+            "l2_cache_size_bytes": l2_cache_size,
+            "l1_cache_size_bytes": l1_cache_size,
+            "lds_size_bytes": lds_size,
+        }
+    )
+
+    if cursor + 256 > body + available:
+        result["error"] = "ASIC_INFO truncated before GPU name"
+        return result
+    result["gpu_name"] = _read_c_string(blob[cursor : cursor + 256])
+    cursor += 256
+
+    if cursor + 16 > body + available:
+        result["error"] = "ASIC_INFO truncated before ALU/texture clocks"
+        return result
+    alu_per_clock, texture_per_clock, prims_per_clock, pixels_per_clock = struct.unpack_from(
+        "<4f", blob, cursor
+    )
+    cursor += 16
+    result.update(
+        {
+            "alu_per_clock": alu_per_clock,
+            "texture_per_clock": texture_per_clock,
+            "prims_per_clock": prims_per_clock,
+            "pixels_per_clock": pixels_per_clock,
+        }
+    )
+
+    if cursor + 24 > body + available:
+        result["error"] = "ASIC_INFO truncated before timestamp frequency"
+        return result
+    gpu_timestamp_frequency, max_shader_core_clock, max_memory_clock = struct.unpack_from(
+        "<QQQ", blob, cursor
+    )
+    cursor += 24
+    result.update(
+        {
+            "gpu_timestamp_frequency_hz": gpu_timestamp_frequency,
+            "max_shader_core_clock_hz": max_shader_core_clock,
+            "max_memory_clock_hz": max_memory_clock,
+        }
+    )
+
+    if cursor + 8 > body + available:
+        result["error"] = "ASIC_INFO truncated before memory type"
+        return result
+    memory_ops_per_clock, memory_chip_type = struct.unpack_from("<II", blob, cursor)
+    cursor += 8
+    result["memory_ops_per_clock"] = memory_ops_per_clock
+    result["memory_chip_type"] = memory_chip_type
+    result["memory_chip_type_name"] = MEMORY_TYPE_NAMES.get(
+        memory_chip_type, f"UNKNOWN_{memory_chip_type}"
+    )
+
+    if cursor + 4 > body + available:
+        result["error"] = "ASIC_INFO truncated before LDS granularity"
+        return result
+    result["lds_granularity"] = struct.unpack_from("<I", blob, cursor)[0]
+    cursor += 4
+
+    # cu_mask[32][2] (uint16) + reserved1[128] + active_pixel_packer_mask[4]
+    # + reserved2[16] + four cache-size fields + padding[4].
+    if cursor + 128 > body + available:
+        result["error"] = "ASIC_INFO truncated before CU mask"
+        return result
+    cu_mask = [
+        list(struct.unpack_from("<2H", blob, cursor + se * 4)) for se in range(32)
+    ]
+    cursor += 128
+    active_ses = [se for se, mask in enumerate(cu_mask) if any(mask)]
+    active_cus = sum(bin(value).count("1") for mask in cu_mask for value in mask)
+    result["cu_mask"] = cu_mask
+    result["active_shader_engines"] = active_ses
+    result["active_shader_engine_count"] = len(active_ses)
+    result["active_compute_unit_count"] = active_cus
+
+    if cursor + 128 + 16 + 16 + 16 + 4 > body + available:
+        result["error"] = "ASIC_INFO truncated in reserved/cache fields"
+        return result
+    cursor += 128  # reserved1
+    active_pixel_packer_mask = list(struct.unpack_from("<4I", blob, cursor))
+    cursor += 16
+    result["active_pixel_packer_mask"] = active_pixel_packer_mask
+    cursor += 16  # reserved2
+    gl1_cache_size, instruction_cache_size, scalar_cache_size, mall_cache_size = struct.unpack_from(
+        "<4I", blob, cursor
+    )
+    cursor += 16
+    result.update(
+        {
+            "gl1_cache_size_bytes": gl1_cache_size,
+            "instruction_cache_size_bytes": instruction_cache_size,
+            "scalar_cache_size_bytes": scalar_cache_size,
+            "mall_cache_size_bytes": mall_cache_size,
+        }
+    )
+
+    result["compute_unit_count"] = (
+        result.get("shader_engines", 0) * result.get("compute_unit_per_shader_engine", 0)
+    )
+    return result
+
+
+def _parse_api_info(blob: bytes, chunk: ChunkHeader) -> dict[str, Any]:
+    """Parse the 560-byte API_INFO chunk (Mesa major 0, minor 2)."""
+
+    expected_size = 560
+    body = chunk.offset + 16
+    available = max(0, min(chunk.size_in_bytes, len(blob) - chunk.offset) - 16)
+    result: dict[str, Any] = {
+        "chunk_offset": chunk.offset,
+        "chunk_size": chunk.size_in_bytes,
+        "truncated": chunk.size_in_bytes < expected_size or available < expected_size - 16,
+        "expected_size": expected_size,
+    }
+    if available < 12:
+        result["error"] = "API_INFO body truncated"
+        return result
+    api_type = struct.unpack_from("<I", blob, body)[0]
+    major_version, minor_version = struct.unpack_from("<HH", blob, body + 4)
+    profiling_mode = struct.unpack_from("<I", blob, body + 8)[0]
+    result.update(
+        {
+            "api_type": api_type,
+            "api_type_name": API_TYPE_NAMES.get(api_type, f"UNKNOWN_{api_type}"),
+            "api_major_version": major_version,
+            "api_minor_version": minor_version,
+            "profiling_mode": profiling_mode,
+            "profiling_mode_name": PROFILING_MODE_NAMES.get(
+                profiling_mode, f"UNKNOWN_{profiling_mode}"
+            ),
+        }
+    )
+    # profiling_mode_data occupies 512 bytes at body+16.
+    instruction_trace_offset = body + 16 + 512
+    if instruction_trace_offset + 12 > body + available:
+        result["error"] = "API_INFO truncated before instruction trace mode"
+        return result
+    instruction_trace_mode = struct.unpack_from("<I", blob, instruction_trace_offset)[0]
+    shader_engine_mask = struct.unpack_from("<I", blob, instruction_trace_offset + 8)[0]
+    result.update(
+        {
+            "instruction_trace_mode": instruction_trace_mode,
+            "instruction_trace_mode_name": INSTRUCTION_TRACE_MODE_NAMES.get(
+                instruction_trace_mode, f"UNKNOWN_{instruction_trace_mode}"
+            ),
+            "instruction_trace_shader_engine_mask": shader_engine_mask,
+        }
+    )
+    return result
+
+
+def parse_chunks(blob: bytes, header: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Walk the chunk table and report structural problems explicitly."""
+
+    chunks: list[dict[str, Any]] = []
+    issues: list[str] = []
+    offset = int(header["chunk_offset"])
+    if offset < 0 or offset > len(blob):
+        return chunks, [f"chunk_offset={offset} is outside the file"]
+
+    while offset + 16 <= len(blob):
+        chunk = parse_chunk_header(blob, offset)
+        if chunk.size_in_bytes <= 0:
+            issues.append(
+                f"chunk {chunk.type_name}#{chunk.index} at offset {offset} has "
+                f"non-positive size {chunk.size_in_bytes}"
+            )
+            break
+        end_offset = offset + chunk.size_in_bytes
+        truncated = end_offset > len(blob)
+        chunk.end_offset = end_offset
+        chunk.truncated = truncated
+        chunks.append(asdict(chunk))
+        if truncated:
+            issues.append(
+                f"chunk {chunk.type_name}#{chunk.index} at offset {offset} claims "
+                f"{chunk.size_in_bytes} bytes but the file ends at {len(blob)}"
+            )
+            break
+        offset = end_offset
+
+    if not issues and offset != len(blob):
+        issues.append(f"{len(blob) - offset} trailing bytes after the last chunk")
+    return chunks, issues
+
+
 def parse_rgp(path: Path) -> dict[str, Any]:
     blob = path.read_bytes()
     header = parse_file_header(blob)
 
-    chunks: list[dict[str, Any]] = []
+    chunks, chunk_issues = parse_chunks(blob, header)
     queue_event_chunks: list[dict[str, Any]] = []
     clock_calibrations: list[dict[str, int]] = []
     code_object_databases: list[dict[str, Any]] = []
@@ -546,15 +896,23 @@ def parse_rgp(path: Path) -> dict[str, Any]:
     pso_correlations: list[dict[str, Any]] = []
     sqtt_descs: list[dict[str, Any]] = []
     sqtt_data_chunks: list[dict[str, Any]] = []
+    asic_info: dict[str, Any] | None = None
+    api_info: dict[str, Any] | None = None
+    raw_spm_chunks: list[dict[str, Any]] = []
+    derived_spm_chunks: list[dict[str, Any]] = []
 
-    offset = int(header["chunk_offset"])
-    while offset + 16 <= len(blob):
-        chunk = parse_chunk_header(blob, offset)
-        if chunk.size_in_bytes <= 0:
-            break
-
-        chunk_dict = asdict(chunk)
-        chunks.append(chunk_dict)
+    for chunk_dict in chunks:
+        chunk = ChunkHeader(
+            offset=chunk_dict["offset"],
+            type_id=chunk_dict["type_id"],
+            type_name=chunk_dict["type_name"],
+            index=chunk_dict["index"],
+            major_version=chunk_dict["major_version"],
+            minor_version=chunk_dict["minor_version"],
+            size_in_bytes=chunk_dict["size_in_bytes"],
+            end_offset=chunk_dict.get("end_offset", 0),
+            truncated=chunk_dict.get("truncated", False),
+        )
 
         if chunk.type_name == "QUEUE_EVENT_TIMINGS":
             queue_event_chunks.append(_parse_queue_event_timings(blob, chunk))
@@ -570,14 +928,50 @@ def parse_rgp(path: Path) -> dict[str, Any]:
             sqtt_descs.append(_parse_sqtt_desc(blob, chunk))
         elif chunk.type_name == "SQTT_DATA":
             sqtt_data_chunks.append(_parse_sqtt_data(blob, chunk))
+        elif chunk.type_name == "ASIC_INFO":
+            asic_info = _parse_asic_info(blob, chunk)
+        elif chunk.type_name == "API_INFO":
+            api_info = _parse_api_info(blob, chunk)
+        elif chunk.type_name == "SPM_DB":
+            raw_spm_chunks.append(parse_spm_db_chunk(blob, chunk_dict))
+        elif chunk.type_name == "DERIVED_SPM_DB":
+            derived_spm_chunks.append(parse_derived_spm_db_chunk(blob, chunk_dict))
 
-        offset += chunk.size_in_bytes
+    # The SPM parsers need the ASIC clocks for unit conversion. Re-parse the
+    # chunks now that ASIC_INFO is known; this keeps the first pass simple and
+    # avoids a second file read.
+    if asic_info:
+        timestamp_frequency = asic_info.get("gpu_timestamp_frequency_hz")
+        shader_clock = asic_info.get("trace_shader_core_clock_hz")
+        raw_spm_chunks = [
+            parse_spm_db_chunk(
+                blob,
+                chunk,
+                timestamp_frequency_hz=timestamp_frequency,
+                trace_shader_core_clock_hz=shader_clock,
+            )
+            for chunk in chunks
+            if chunk["type_name"] == "SPM_DB"
+        ]
+        derived_spm_chunks = [
+            parse_derived_spm_db_chunk(
+                blob,
+                chunk,
+                timestamp_frequency_hz=timestamp_frequency,
+                trace_shader_core_clock_hz=shader_clock,
+            )
+            for chunk in chunks
+            if chunk["type_name"] == "DERIVED_SPM_DB"
+        ]
 
     return {
         "file": str(path),
         "size_bytes": len(blob),
         "header": header,
         "chunks": chunks,
+        "chunk_issues": chunk_issues,
+        "asic_info": asic_info,
+        "api_info": api_info,
         "queue_event_chunks": queue_event_chunks,
         "clock_calibrations": clock_calibrations,
         "code_object_databases": code_object_databases,
@@ -585,5 +979,9 @@ def parse_rgp(path: Path) -> dict[str, Any]:
         "pso_correlations": pso_correlations,
         "sqtt_descs": sqtt_descs,
         "sqtt_data_chunks": sqtt_data_chunks,
+        "spm": {
+            "raw_chunks": raw_spm_chunks,
+            "derived_chunks": derived_spm_chunks,
+        },
         "_blob": blob,
     }

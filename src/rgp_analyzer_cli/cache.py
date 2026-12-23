@@ -6,7 +6,7 @@ from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Any
 
-CACHE_SCHEMA_VERSION = 9
+CACHE_SCHEMA_VERSION = 10
 
 
 def repo_root() -> Path:
@@ -41,27 +41,32 @@ def capture_identity(path: Path) -> dict[str, Any]:
     }
 
 
-def cache_key(*, command: str, capture: Path, options: Any) -> str:
+def cache_key(*, command: str, capture: Path, options: Any, signature: Any = None) -> str:
     payload = {
         "schema_version": CACHE_SCHEMA_VERSION,
         "command": command,
         "capture": capture_identity(capture),
         "options": _normalize(options),
+        "signature": _normalize(signature),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
-def load_json_cache(*, command: str, capture: Path, options: Any) -> dict[str, Any] | list[Any] | None:
-    key = cache_key(command=command, capture=capture, options=options)
+def load_json_cache(
+    *, command: str, capture: Path, options: Any, signature: Any = None
+) -> dict[str, Any] | list[Any] | None:
+    key = cache_key(command=command, capture=capture, options=options, signature=signature)
     path = cache_root() / f"{command}-{key}.json"
     if not path.exists():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def store_json_cache(*, command: str, capture: Path, options: Any, payload: Any) -> Any:
-    key = cache_key(command=command, capture=capture, options=options)
+def store_json_cache(
+    *, command: str, capture: Path, options: Any, payload: Any, signature: Any = None
+) -> Any:
+    key = cache_key(command=command, capture=capture, options=options, signature=signature)
     path = cache_root() / f"{command}-{key}.json"
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     return payload

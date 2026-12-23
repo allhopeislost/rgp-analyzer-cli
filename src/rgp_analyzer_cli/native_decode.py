@@ -9,12 +9,40 @@ from pathlib import Path
 from typing import Any
 
 from .decode_bridge import decoder_bridge, find_code_object_record
+from .pal_elf import PAL_ADAPTER_VERSION, PalElfError, adapt_pal_elf, summarize_adaptation
 from .parser import materialize_code_object_payload
+from .pc_coverage import PC_COVERAGE_SCHEMA_VERSION, summarize_pc_coverage
 from .sqtt_stitch import stitch_hotspots
+
+
+#: Bump when the native helper's JSON schema or decode behaviour changes.
+DECODER_HELPER_VERSION = 2
 
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
+
+
+def file_identity(path: Path | None) -> dict[str, Any] | None:
+    """Return a cheap identity for a binary, or None when it does not exist."""
+    if path is None or not path.exists():
+        return None
+    stat = path.stat()
+    return {"path": str(path.resolve()), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def decode_cache_signature(helper: Path | None, decoder_lib_dir: Path | None) -> dict[str, Any]:
+    """Inputs that must invalidate a cached decode when they change."""
+    decoder_lib = None
+    if decoder_lib_dir is not None:
+        decoder_lib = decoder_lib_dir / "librocprof-trace-decoder.so"
+    return {
+        "pal_adapter_version": PAL_ADAPTER_VERSION,
+        "pc_coverage_schema_version": PC_COVERAGE_SCHEMA_VERSION,
+        "decoder_helper_version": DECODER_HELPER_VERSION,
+        "helper": file_identity(helper),
+        "decoder_lib": file_identity(decoder_lib),
+    }
 
 
 def build_native_helper(repo_root_path: Path) -> Path:
@@ -29,10 +57,17 @@ def build_native_helper(repo_root_path: Path) -> Path:
 
 
 def default_decoder_lib_dir() -> Path | None:
-    candidates = [
-        Path("/home/taowen/projects/rocprof-trace-decoder/releases/linux_glibc_2_28_x86_64"),
-        Path("/opt/rocm/lib"),
-    ]
+    candidates = []
+    env = os.environ.get("RGP_ANALYZER_DECODER_LIB_DIR")
+    if env:
+        candidates.append(Path(env))
+    candidates.extend(
+        [
+            repo_root() / ".cache" / "deps" / "decoder",
+            Path("/home/taowen/projects/rocprof-trace-decoder/releases/linux_glibc_2_28_x86_64"),
+            Path("/opt/rocm/lib"),
+        ]
+    )
     for candidate in candidates:
         if (candidate / "librocprof-trace-decoder.so").exists():
             return candidate
@@ -51,7 +86,8 @@ def prepare_decode_artifacts(
     *,
     temp_root: Path,
     stream_limit: int,
-) -> tuple[dict[str, Any], Path]:
+    adapt_pal: bool = True,
+) -> tuple[dict[str, Any], Path, dict[str, Any]]:
     bridge = decoder_bridge(report)
     code_dir = temp_root / "code-objects"
     sqtt_dir = temp_root / "sqtt"
@@ -63,12 +99,36 @@ def prepare_decode_artifacts(
         "# type<TAB>fields...",
     ]
 
+    adaptation_results: list[dict[str, Any]] = []
     for item in bridge["entries"]:
         record = find_code_object_record(report, item["code_object_index"])
         if record is None:
             continue
+        text_section = next(
+            (section for section in record.get("elf", {}).get("sections", []) if section.get("name") == ".text"),
+            None,
+        )
+        if text_section is not None:
+            item["text_vaddr"] = int(text_section.get("addr", 0) or 0)
+            item["text_size"] = int(text_section.get("size", 0) or 0)
+            item["text_offset"] = int(text_section.get("offset", 0) or 0)
         path = code_dir / f"code-object-{item['bridge_index']:03d}.elf"
-        path.write_bytes(materialize_code_object_payload(report, record, pad_elf=True))
+        payload = materialize_code_object_payload(report, record, pad_elf=True)
+        if adapt_pal:
+            try:
+                payload, info = adapt_pal_elf(payload)
+            except PalElfError as exc:
+                adaptation_results.append(
+                    {"index": item["code_object_index"], "error": str(exc)}
+                )
+                # Keep the original payload so the decoder still reports its own
+                # rejection instead of silently dropping the object.
+            else:
+                adaptation_results.append({"index": item["code_object_index"], **info})
+                item["text_vaddr"] = int(info.get("text_vaddr", item.get("text_vaddr", 0)) or 0)
+                item["text_size"] = int(info.get("text_size", item.get("text_size", 0)) or 0)
+                item["text_offset"] = int(info.get("text_offset", item.get("text_offset", 0)) or 0)
+        path.write_bytes(payload)
         manifest_lines.append(
             "\t".join(
                 [
@@ -104,7 +164,7 @@ def prepare_decode_artifacts(
 
     manifest_path = temp_root / "decoder-manifest.tsv"
     manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
-    return bridge, manifest_path
+    return bridge, manifest_path, summarize_adaptation(adaptation_results)
 
 
 def run_decode_helper(
@@ -120,7 +180,9 @@ def run_decode_helper(
 ) -> dict[str, Any]:
     temp_root = Path(tempfile.mkdtemp(prefix="rgp-analyzer-decode-"))
     try:
-        bridge, manifest_path = prepare_decode_artifacts(report, temp_root=temp_root, stream_limit=stream_limit)
+        bridge, manifest_path, pal_adaptation = prepare_decode_artifacts(
+            report, temp_root=temp_root, stream_limit=stream_limit
+        )
         cmd = [str(helper), "--manifest", str(manifest_path), "--hotspot-limit", str(hotspot_limit)]
         if decoder_lib_dir is not None:
             cmd.extend(["--decoder-lib-dir", str(decoder_lib_dir)])
@@ -143,11 +205,25 @@ def run_decode_helper(
             if stitched is not None:
                 parsed_json["stitched"] = stitched
             parsed_json["bridge"] = bridge
+            parsed_json["pal_adaptation"] = pal_adaptation
+            parsed_json["hotspot_limit"] = hotspot_limit
+            parsed_json["decode_scope"] = "sqtt_data_format"
+            parsed_json["stitch_status"] = "unvalidated"
+            parsed_json["pc_coverage"] = summarize_pc_coverage(parsed_json, bridge["entries"])
+            resolved = int(parsed_json["pc_coverage"].get("resolved_observed_instructions", 0) or 0)
+            observed = int(parsed_json["pc_coverage"].get("observed_hotspot_instructions", 0) or 0)
+            if resolved > 0:
+                parsed_json["stitch_status"] = "pc_attributed"
+            elif observed > 0:
+                parsed_json["stitch_status"] = "no_pc_attribution"
+            parsed_json["pc_attribution_status"] = parsed_json["stitch_status"]
         return {
             "bridge": bridge,
+            "pal_adaptation": pal_adaptation,
             "manifest_path": manifest_path,
             "temp_root": temp_root,
             "command": cmd,
+            "decoder_lib_dir": str(decoder_lib_dir) if decoder_lib_dir else None,
             "returncode": proc.returncode,
             "stdout": proc.stdout,
             "stderr": proc.stderr,

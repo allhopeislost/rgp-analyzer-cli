@@ -84,6 +84,15 @@ def _decode_diagnostics(report: dict[str, Any], decode_json: dict[str, Any]) -> 
     likely_missing_codeobj_instrumentation = (
         code_object_load_failures > 0 and shaderdata_records == 0 and zero_code_object_hotspots == total_hotspots and total_hotspots > 0
     )
+    # Distinct from the case above: every code object loaded, yet the decoder
+    # still reported no code-object attribution for any instruction. That is a
+    # trace/decoder limitation, not an ELF ingestion failure.
+    pc_attribution_missing = (
+        code_object_load_failures == 0
+        and total_instructions > 0
+        and total_hotspots > 0
+        and zero_code_object_hotspots == total_hotspots
+    )
     sparse_runtime_trace = (
         total_sqtt_trace_bytes > 0
         and queue_event_count == 0
@@ -101,6 +110,7 @@ def _decode_diagnostics(report: dict[str, Any], decode_json: dict[str, Any]) -> 
         "queue_event_count": queue_event_count,
         "total_sqtt_trace_bytes": total_sqtt_trace_bytes,
         "likely_missing_codeobj_instrumentation": likely_missing_codeobj_instrumentation,
+        "pc_attribution_missing": pc_attribution_missing,
         "sparse_runtime_trace": sparse_runtime_trace,
     }
 
@@ -209,8 +219,18 @@ def stitch_hotspots(report: dict[str, Any], decode_json: dict[str, Any] | None) 
                 assignment_count = dispatch_assignment_histogram.get(int(entry["code_object_index"]), 0)
                 dispatch_isa_entry = ((dispatch_isa or {}).get("code_objects") or {}).get(int(entry["code_object_index"]), {})
                 global_dispatch_isa_entry = (dispatch_isa_overview.get("code_objects") or {}).get(int(entry["code_object_index"]), {})
+                estimated = address_kind in {
+                    "entry_point_guess",
+                    "dispatch_span_assignment_guess",
+                    "relative_vaddr_guess",
+                }
                 candidate = {
                     "match_kind": address_kind,
+                    "estimated": estimated,
+                    "excluded_from_cost_ranking": estimated,
+                    "attribution_basis": (
+                        "guess" if estimated else "load_range_match"
+                    ),
                     "code_object_index": entry["code_object_index"],
                     "bridge_index": entry["bridge_index"],
                     "stream_match_kind": stream_model.get("stream_match_kind"),
@@ -259,8 +279,17 @@ def stitch_hotspots(report: dict[str, Any], decode_json: dict[str, Any] | None) 
                 share = primary.get("dispatch_assignment_share")
                 dispatch_isa_share = primary.get("dispatch_isa_mapped_dispatch_share")
                 top_pc = (primary.get("dispatch_isa_top_pcs") or [None])[0]
+                primary_estimated = bool(primary.get("estimated"))
                 annotated["stitch_summary"] = {
                     "candidate_count": len(candidates),
+                    "attribution_status": (
+                        "estimated_only" if primary_estimated else "resolved"
+                    ),
+                    "primary_is_estimated": primary_estimated,
+                    "cost_ranking_eligible": not primary_estimated,
+                    "estimated_candidate_count": sum(
+                        1 for candidate in candidates if candidate.get("estimated")
+                    ),
                     "primary_code_object_index": primary.get("code_object_index"),
                     "primary_match_kind": primary.get("match_kind"),
                     "primary_symbol": (primary.get("symbol") or {}).get("name") or primary.get("entry_point"),
@@ -280,6 +309,10 @@ def stitch_hotspots(report: dict[str, Any], decode_json: dict[str, Any] | None) 
             else:
                 annotated["stitch_summary"] = {
                     "candidate_count": 0,
+                    "attribution_status": "unresolved",
+                    "primary_is_estimated": False,
+                    "cost_ranking_eligible": False,
+                    "estimated_candidate_count": 0,
                     "primary_code_object_index": None,
                     "primary_match_kind": None,
                     "primary_symbol": None,
