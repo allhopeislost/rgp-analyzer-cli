@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 from .compare import compare_v1_v2
+from .hot import STAGES, HotError, hot_payload, render_hot
 from .metrics_reference import (
     metrics_reference_payload,
     render_metrics_reference_markdown,
     render_metrics_reference_report_section,
 )
-from .models import CompareOptions, DecodeOptions, DispatchIsaOptions, ShaderFocusOptions, TriageOptions
+from .models import CompareOptions, DecodeOptions, DispatchIsaOptions, HotOptions, ShaderFocusOptions, TriageOptions
 from .render import (
     render_compare_region_focus_payload,
     render_code_object_isa_payload,
@@ -47,6 +49,20 @@ def _json_output(payload: object) -> int:
     return 0
 
 
+def _not_negative(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must not be below 0")
+    return value
+
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="rgp-analyzer", description="CLI for RGP analysis")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -58,6 +74,24 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect_parser = subparsers.add_parser("inspect")
     add_capture(inspect_parser)
     inspect_parser.add_argument("--limit", type=int, default=10)
+
+    hot_parser = subparsers.add_parser(
+        "hot", help="the dearest shaders and instructions of a RADV capture (gfx1100), with the name of the pass"
+    )
+    add_capture(hot_parser)
+    hot_parser.add_argument("--shaders", type=_positive, default=6, help="how many shaders (default 6)")
+    hot_parser.add_argument("--top", type=_positive, default=6, help="how many instructions of each (default 6)")
+    hot_parser.add_argument("--shader", type=int, default=None, help="only this code object, with its branches")
+    hot_parser.add_argument("--stage", choices=STAGES, default=None)
+    hot_parser.add_argument(
+        "--context",
+        type=_not_negative,
+        default=None,
+        help="instructions around each line (default 0, with --shader 3)",
+    )
+    hot_parser.add_argument("--helper", type=Path, default=None, help="another build of native/sqtt_hot")
+    hot_parser.add_argument("--build-helper", action="store_true", help="build native/sqtt_hot again first")
+    hot_parser.add_argument("--isa-tool", default=None, help="another llvm-objdump")
 
     trace_quality_parser = subparsers.add_parser("trace-quality")
     add_capture(trace_quality_parser)
@@ -337,6 +371,29 @@ def main() -> int:
         if args.as_json:
             return _json_output(payload)
         print(render_inspect(session.report, limit=args.limit))
+        return 0
+
+    if args.command == "hot":
+        try:
+            payload = hot_payload(
+                session,
+                HotOptions(
+                    shaders=args.shaders,
+                    top=args.top,
+                    shader=args.shader,
+                    stage=args.stage,
+                    context=args.context,
+                    helper=args.helper,
+                    build_helper=args.build_helper,
+                    isa_tool=args.isa_tool,
+                ),
+            )
+        except HotError as error:
+            print(f"rgp-analyzer hot: {error}", file=sys.stderr)
+            return 1
+        if args.as_json:
+            return _json_output(payload)
+        print(render_hot(payload, branches=args.shader is not None))
         return 0
 
     if args.command == "trace-quality":

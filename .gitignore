@@ -59,3 +59,6 @@ third_party/ggml/
 third_party/outetts-ref/
 third_party/tts.cpp-ref/
 third_party/whisper.cpp/
+
+# instruction walker build output
+native/sqtt_hot/build/

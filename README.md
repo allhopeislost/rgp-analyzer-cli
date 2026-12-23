@@ -19,7 +19,7 @@ Current public-path limits are explicit in tool output and in [docs/metrics.md](
 - no active-lane / `exec_mask` data
 - no fine-grained not-issued-reason taxonomy
 - no stride / cacheline-efficiency metrics
-- no exact RGP-GUI-equivalent runtime-PC stitching for Mesa graphics captures: PAL code objects now load, but this decoder has no RADV code-object marker packets or graphics PGM-register tracking, so graphics instruction PCs stay unattributed (compute dispatch entry PCs are visible)
+- `hot` ties instructions to shaders for gfx1100 RADV captures; the other commands do not: PAL code objects now load, but this decoder has no RADV code-object marker packets or graphics PGM-register tracking, so graphics instruction PCs stay unattributed (compute dispatch entry PCs are visible)
 - no per-draw or per-shader attribution of SPM samples
 
 ## What I need from this tool
@@ -114,6 +114,8 @@ Heavy commands (`decode-sqtt`, `dispatch-isa-map`, `shader-triage`) now cache JS
   Use this when you want a stable explanation section for a tuning report.
   The same content is also checked into [docs/metrics.md](/home/taowen/projects/rgp-analyzer-cli/docs/metrics.md).
 
+- `hot`
+  The dearest shaders and instructions of a gfx1100 RADV capture, with the name of the pass. See below.
 - `trace-quality`
   The capture-level evidence report. It lists chunk IDs/versions/sizes, ASIC identity and the active SE/CU mask,
   submit classification (main frame vs startup/upload), SQTT stream coverage, optional native decode quality,
@@ -123,6 +125,54 @@ Heavy commands (`decode-sqtt`, `dispatch-isa-map`, `shader-triage`) now cache JS
 
 - `dispatch-isa-map`
   Uses the `.rgp` stitch model plus vendored raw SQTT decode to recover dispatch-segment ISA evidence without relying on an external `tinygrad` checkout.
+
+## Dearest instructions: `hot`
+
+```bash
+rgp-analyzer hot capture.rgp                        # the 6 dearest shaders, 6 instructions of each
+rgp-analyzer hot capture.rgp --stage pixel --shaders 10 --top 3
+rgp-analyzer hot capture.rgp --shader 60 --top 10   # one code object, with surroundings and its branches
+rgp-analyzer hot capture.rgp --json
+```
+
+For RADV captures of gfx1100 with instruction timing. Every instruction packet of every wave on the traced SIMD is
+tied to an instruction of its shader, for pixel, geometry and compute shaders, and the shader engines are added up.
+It needs `llvm-objdump` and a C++ compiler (the walker in `native/sqtt_hot` is built at the first use), not the AMD
+decoder.
+
+How it works: the program registers in the stream give the entry points of the shaders. A wave belongs to the shader
+whose code can leave exactly the packets the wave left, from the entry point to `s_endpgm`; the last six programs of
+its stage are tried, the newest first. The name of the pass is the debug label (`vkCmdBeginDebugUtilsLabelEXT`) that
+was open when a draw or dispatch was recorded with that shader. A copy or clear the driver does with a shader of its
+own is named `[driver: CopyImage]` behind the label.
+
+What the figures are, and are not:
+
+- `cycles` is the time a wave stood before an instruction: from its packet before to this one. For a wait the line
+  also names the instruction waited for.
+- Cycles are added up over waves that run side by side, on one SIMD of each engine. They are **no milliseconds and no
+  share of the frame**. What a change is worth has to be measured with the change made.
+- `busy` is the number of vector instructions the other waves of the SIMD issued per cycle meanwhile. Near 0 the SIMD
+  stood still and the wait is lost time. About 0.5 or more means the vector unit was full (near 1 for
+  waves of 32 threads) and the wave queued: a
+  `v_rcp_f32` with a thousand cycles at busy 0.6 is not dear itself, it is where the wave lost its turn. Making the
+  shader do less helps there, removing that one instruction does not.
+- `threads` counts what the wave start says; a pixel wave can hold helper pixels, so it is an upper limit for pixels.
+  Geometry waves do not tell theirs.
+- A line of the report that says "also fit another shader" cannot tell two variants of one shader apart; the one bound
+  last gets the wave.
+
+Seen on two captures of 130 MB (December 2026): 100.00 % of 26.4 and 22.7 million packets fit, in 1.3 and 1.6 seconds.
+
+It refuses with exit code 1 when under 95 % of the packets of any engine fit an instruction ("not to be trusted"),
+and for any other chip.
+
+The "ready" packets of the stream do not split a wait into waiting for data and waiting for a turn: none of 414,248
+waits looked at had one, and 7 % of the slow `v_rcp` did. That is why `busy` is there instead.
+
+The packet layout follows AMD's `rocprof-trace-decoder` (MIT). The idea of walking along the disassembly is also used
+by `wavewait` (Apache-2.0). The walker here was written anew after a trial of our own, whose author had read `wavewait`.
+Its source was not at hand, so the two were **not compared line by line**: do that before this goes to anyone else.
 
 ## Trace quality and SPM
 
@@ -253,7 +303,7 @@ Current behavior:
 
 ## What it still does not do
 
-- exact RGP-GUI-equivalent runtime-PC stitching for Mesa captures
+- exact RGP-GUI-equivalent runtime-PC stitching for Mesa captures outside `hot` (gfx1100)
 - full barrier / occupancy / stall-reason interpretation
 - full SQTT packet semantics
 - per-draw or per-shader attribution of SPM samples

@@ -73,3 +73,15 @@ class ShaderFocusOptions:
     code_object_index: int | None = None
     source_file: Path | None = None
     use_cache: bool = True
+
+
+@dataclass(frozen=True)
+class HotOptions:
+    shaders: int = 6
+    top: int = 6
+    shader: int | None = None
+    stage: str | None = None
+    context: int | None = None
+    helper: Path | None = None
+    build_helper: bool = False
+    isa_tool: str | None = None

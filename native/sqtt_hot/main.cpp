@@ -1,0 +1,742 @@
+// Ties every instruction packet of a gfx11 thread trace stream to an instruction of its shader.
+//
+//   sqtt-hot TABLE FILE OFFSET SIZE [--markers]
+//
+// TABLE is written by hot.py; OFFSET and SIZE say where in FILE the stream of one shader engine is. The result goes
+// to standard output as lines of tab-separated fields; the first field says what a line is (see print_results).
+//
+// The packet layout follows AMD's rocprof-trace-decoder (MIT, ROCm/rocm-systems). The way from a packet to an
+// instruction is our own: the program registers in the stream give the entry points, and a wave belongs to the
+// shader whose code can produce exactly the packets the wave left behind, from its entry point to its s_endpgm.
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace
+{
+
+// ---- the stream -------------------------------------------------------------------------------------------------
+
+enum class Packet
+{
+    Unknown,
+    Instruction,
+    Vector,
+    Immediate,
+    ImmediateMask,
+    WaveStart,
+    WaveEnd,
+    Register,
+    Header,
+    Timestamp,
+    ShortTime,
+    Padding,
+    Other,
+};
+
+struct Layout
+{
+    Packet packet;
+    unsigned pattern;      // value of the lowest bits
+    unsigned pattern_bits; // how many of them
+    unsigned length;       // of the packet, in bits
+    unsigned time_begin;   // the field with the time since the packet before
+    unsigned time_end;
+};
+
+constexpr Layout kLayouts[] = {
+    {Packet::Instruction, 0x02, 3, 20, 4, 7},
+    {Packet::Vector, 0x03, 3, 12, 3, 6},
+    {Packet::Immediate, 0x0d, 4, 12, 4, 7},
+    {Packet::ImmediateMask, 0x04, 5, 24, 5, 8},
+    {Packet::WaveStart, 0x0c, 5, 32, 5, 7},
+    {Packet::WaveEnd, 0x15, 5, 20, 5, 8},
+    {Packet::Register, 0x09, 4, 64, 4, 7},
+    {Packet::Header, 0x11, 7, 64, 0, 0},
+    {Packet::Timestamp, 0x01, 7, 48, 12, 48},
+    {Packet::ShortTime, 0x08, 4, 8, 4, 8},
+    {Packet::Padding, 0x00, 4, 4, 0, 0},
+    {Packet::Other, 0x0e, 4, 8, 4, 6},   // vector unit at work
+    {Packet::Other, 0x0f, 4, 8, 4, 6},   // memory unit at work
+    {Packet::Other, 0x14, 5, 24, 5, 8},  // waves ready
+    {Packet::Other, 0x21, 7, 64, 8, 11}, // new program counter
+    {Packet::Other, 0x1c, 5, 48, 5, 7},  // wave start, ray tracing form
+    {Packet::Other, 0x05, 5, 20, 5, 8},  // wave allocated
+    {Packet::Other, 0x06, 5, 52, 5, 8},  // shader data
+    {Packet::Other, 0x16, 5, 28, 5, 8},  // shader data, short
+    {Packet::Other, 0x31, 7, 48, 7, 9},  // utilisation
+    {Packet::Other, 0x51, 7, 24, 7, 16}, // miscellaneous
+    {Packet::Other, 0x61, 8, 24, 8, 11}, // event
+    {Packet::Other, 0xe1, 8, 32, 8, 11}, // event of the front end
+    {Packet::Other, 0x71, 7, 64, 7, 10}, // register at the start
+};
+
+constexpr unsigned kNibble = 4;
+constexpr unsigned kWordBits = 64;
+constexpr int64_t kShortTimeBase = 4;   // a short time packet counts from here
+constexpr unsigned kTimestampIsClock = 9; // set: the packet pairs clocks and does not move the time
+
+uint64_t bits(uint64_t value, unsigned begin, unsigned end)
+{
+    return (value >> begin) & ((uint64_t{1} << (end - begin)) - 1);
+}
+
+class Reader
+{
+public:
+    explicit Reader(std::vector<uint8_t> data) : data_(std::move(data))
+    {
+        end_ = data_.size() * 8;
+        data_.resize(data_.size() + 2 * sizeof(uint64_t), 0); // a word read at the end stays inside
+        for (unsigned low = 0; low < table_.size(); ++low)
+        {
+            table_[low] = {Packet::Unknown, 0, 0, kNibble, 0, 0};
+            for (const Layout &layout : kLayouts)
+                if (bits(low, 0, layout.pattern_bits) == layout.pattern)
+                    table_[low] = layout;
+        }
+    }
+
+    // The next packet that is no padding and no bare time. False at the end of the stream.
+    bool next()
+    {
+        while (position_ + kNibble <= end_)
+        {
+            uint64_t word = 0;
+            std::memcpy(&word, &data_[position_ / 8], sizeof word);
+            if (position_ % 8)
+                word = word >> kNibble | uint64_t{data_[position_ / 8 + 8]} << (kWordBits - kNibble);
+            const Layout &layout = table_[word & 0xff];
+            if (position_ + layout.length > end_)
+                return false;
+            position_ += layout.length;
+            raw = layout.length < kWordBits ? bits(word, 0, layout.length) : word;
+            packet = layout.packet;
+            if (packet == Packet::Timestamp && bits(raw, kTimestampIsClock, kTimestampIsClock + 1))
+                continue;
+            if (layout.time_end)
+                time += static_cast<int64_t>(bits(raw, layout.time_begin, layout.time_end));
+            if (packet == Packet::ShortTime)
+                time += kShortTimeBase;
+            if (packet != Packet::ShortTime && packet != Packet::Padding && packet != Packet::Timestamp)
+                return true;
+        }
+        return false;
+    }
+
+    Packet packet = Packet::Unknown;
+    uint64_t raw = 0;
+    int64_t time = 0;
+
+private:
+    std::vector<uint8_t> data_;
+    std::array<Layout, 256> table_{};
+    size_t position_ = 0; // in bits
+    size_t end_ = 0;
+};
+
+// ---- the shaders ------------------------------------------------------------------------------------------------
+
+// The letters hot.py gives an instruction.
+enum Kind : char
+{
+    kSilent = '-',   // leaves no packet
+    kEnd = 'X',      // s_endpgm
+    kConstant = 'c', // scalar load
+    kBranch = 'b',
+    kJump = 'j', // to an address in a register: the walk ends there
+    kMessage = 'm',
+    kBarrier = 'r',
+    kInternal = 'i', // waits, clauses and modes
+    kScalar = 's',
+    kVector = 'v',
+    kExport = 'e',
+    kAttribute = 'p', // lds_param_load and lds_direct_load
+    kSharedMemory = 'd',
+    kImage = 't',
+    kBuffer = 'g',
+};
+
+constexpr int kCounters = 4; // vector loads, vector stores, scalar loads and messages, exports
+constexpr int kNone = -1;
+
+// The program registers come in two halves. The high one is the same for all shaders of a capture and is not
+// written for every stage, so a program is looked up by the low one.
+constexpr uint64_t kProgramMask = (uint64_t{1} << 40) - 1;
+
+struct Instruction
+{
+    uint64_t address = 0;
+    int next = kNone;
+    int jump = kNone;
+    char kind = 0;
+    int counter = kNone;                   // the counter it raises
+    std::array<int, kCounters> wait_until{}; // how many may be left, kNone: does not wait for this counter
+    bool waits = false;
+};
+
+enum Stage
+{
+    kPixel,
+    kGeometry,
+    kCompute,
+    kStages,
+};
+
+struct Program
+{
+    int first = kNone;
+    int stage = kNone;
+};
+
+struct Shaders
+{
+    std::vector<Instruction> instructions;
+    std::unordered_map<uint64_t, int> at;
+    std::unordered_map<uint64_t, int> program_at;
+    std::vector<Program> programs;
+};
+
+Shaders read_table(const char *path)
+{
+    std::ifstream file(path);
+    if (!file)
+        throw std::runtime_error(std::string("cannot read ") + path);
+    Shaders shaders;
+    std::vector<std::array<uint64_t, 2>> targets; // next and jump address
+    std::string line;
+    while (std::getline(file, line))
+    {
+        std::istringstream fields(line);
+        std::string type;
+        fields >> type;
+        if (type == "I")
+        {
+            Instruction instruction;
+            uint64_t next = 0, jump = 0;
+            fields >> std::hex >> instruction.address >> next >> jump >> std::dec >> instruction.kind >>
+                instruction.counter;
+            for (int &left : instruction.wait_until)
+            {
+                fields >> left;
+                instruction.waits |= left != kNone;
+            }
+            if (fields && next > instruction.address && instruction.counter >= kNone && instruction.counter < kCounters)
+            {
+                shaders.at[instruction.address] = static_cast<int>(shaders.instructions.size());
+                shaders.instructions.push_back(instruction);
+                targets.push_back({next, jump});
+                continue;
+            }
+        }
+        else if (type == "P")
+        {
+            uint64_t address = 0;
+            Program program;
+            fields >> std::hex >> address >> std::dec >> program.stage;
+            const auto first = shaders.at.find(address);
+            if (fields && first != shaders.at.end() && program.stage >= 0 && program.stage < kStages)
+            {
+                program.first = first->second;
+                shaders.program_at[address & kProgramMask] = static_cast<int>(shaders.programs.size());
+                shaders.programs.push_back(program);
+                continue;
+            }
+        }
+        throw std::runtime_error("bad line in the table: " + line);
+    }
+    const auto find = [&](uint64_t address)
+    {
+        const auto found = shaders.at.find(address);
+        return address && found != shaders.at.end() ? found->second : kNone;
+    };
+    for (size_t i = 0; i < targets.size(); ++i)
+    {
+        shaders.instructions[i].next = find(targets[i][0]);
+        shaders.instructions[i].jump = find(targets[i][1]);
+    }
+    return shaders;
+}
+
+// ---- waves ------------------------------------------------------------------------------------------------------
+
+struct Step
+{
+    int64_t time = 0;
+    uint64_t vector_before = 0; // vector instructions of this SIMD up to here, this one not counted
+    uint64_t vector_after = 0;  // the same with this one
+    Packet packet = Packet::Unknown;
+    uint8_t code = 0; // of an instruction packet
+};
+
+struct Wave
+{
+    bool running = false;
+    int64_t start = 0;
+    int stage = kNone;
+    unsigned threads = 0;
+    std::vector<Step> steps;
+    std::vector<int> candidates;
+};
+
+// Codes of an instruction packet.
+constexpr uint8_t kCodeScalar = 0x00;
+constexpr uint8_t kCodeConstantLoad = 0x01;
+constexpr uint8_t kCodeConstantLoadWide = 0x02;
+constexpr uint8_t kCodeJumpTaken = 0x03;
+constexpr uint8_t kCodeJumpNotTaken = 0x04;
+constexpr uint8_t kCodeJumpRegister = 0x05;
+constexpr uint8_t kCodeScalarOther = 0x07;
+constexpr uint8_t kCodeMessage = 0x09;
+constexpr uint8_t kCodeVectorFirst = 0x0a;
+constexpr uint8_t kCodeVectorLast = 0x12;
+constexpr uint8_t kCodeBarrier = 0x13;
+constexpr uint8_t kCodeExportFirst = 0x14;
+constexpr uint8_t kCodeExportLast = 0x15;
+constexpr uint8_t kCodeWaveMarkFirst = 0x16; // no instruction: the start of a pixel wave
+constexpr uint8_t kCodeWaveMarkLast = 0x19;
+constexpr uint8_t kCodeMemoryFirst = 0x1c;
+constexpr uint8_t kCodeMemoryLast = 0x4e;
+constexpr uint8_t kCodeOtherSimdFirst = 0x50; // memory instructions of the other SIMD
+constexpr uint8_t kCodeOtherSimdLast = 0x66;
+constexpr uint8_t kCodeAttributeFirst = 0x6e;
+constexpr uint8_t kCodeAttributeLast = 0x6f;
+constexpr uint8_t kCodeScalarSaveMask = 0x72;
+constexpr uint8_t kCodeVectorCompareFirst = 0x73; // vector compares that also set the mask
+constexpr uint8_t kCodeVectorCompareLast = 0x74;
+
+bool within(uint8_t code, uint8_t first, uint8_t last)
+{
+    return code >= first && code <= last;
+}
+
+bool is_vector(const Step &step)
+{
+    if (step.packet != Packet::Instruction)
+        return step.packet == Packet::Vector;
+    return within(step.code, kCodeVectorFirst, kCodeVectorLast) ||
+           within(step.code, kCodeVectorCompareFirst, kCodeVectorCompareLast);
+}
+
+// Is this code no instruction of a wave on this SIMD?
+bool is_foreign(uint8_t code)
+{
+    return within(code, kCodeWaveMarkFirst, kCodeWaveMarkLast) || within(code, kCodeOtherSimdFirst, kCodeOtherSimdLast);
+}
+
+// Can this instruction leave this packet?
+bool can_leave(char kind, const Step &step)
+{
+    if (step.packet == Packet::Vector)
+        return kind == kVector;
+    if (step.packet != Packet::Instruction) // immediate; also a vector or memory instruction with no thread left
+        return kind && std::strchr("irvtgdp", kind);
+    const uint8_t code = step.code;
+    if (code == kCodeScalar || code == kCodeScalarOther || code == kCodeScalarSaveMask)
+        return kind == kScalar;
+    if (code == kCodeConstantLoad || code == kCodeConstantLoadWide)
+        return kind == kConstant;
+    if (code == kCodeJumpTaken || code == kCodeJumpNotTaken)
+        return kind == kBranch;
+    if (code == kCodeJumpRegister)
+        return kind == kJump;
+    if (code == kCodeMessage)
+        return kind == kMessage;
+    if (is_vector(step))
+        return kind == kVector;
+    if (code == kCodeBarrier)
+        return kind == kBarrier;
+    if (within(code, kCodeExportFirst, kCodeExportLast))
+        return kind == kExport;
+    if (within(code, kCodeAttributeFirst, kCodeAttributeLast))
+        return kind == kAttribute;
+    if (within(code, kCodeMemoryFirst, kCodeMemoryLast))
+        return kind == kImage || kind == kBuffer || kind == kSharedMemory;
+    return false;
+}
+
+struct Cost
+{
+    uint64_t hits = 0;
+    int64_t cycles = 0;
+    uint64_t vector_meanwhile = 0; // vector instructions other waves of the SIMD issued in those cycles
+    uint64_t taken = 0;            // branches
+    uint64_t empty = 0;            // vector or memory instructions with no thread left
+};
+
+struct ProgramCost
+{
+    uint64_t waves = 0;
+    uint64_t threads = 0;
+    int64_t cycles = 0;
+    uint64_t packets = 0;
+    uint64_t ambiguous = 0; // waves that also fit another recent program
+    uint64_t vector_meanwhile = 0;
+};
+
+struct WaitCost
+{
+    uint64_t hits = 0;
+    int64_t cycles = 0;
+};
+
+// Which waves of the stream are reported: those of one SIMD.
+struct TracedSimd
+{
+    unsigned array = 0;
+    unsigned group = 0;
+    unsigned simd = 0;
+};
+
+constexpr int kSlots = 32;
+constexpr int kMaskSlots = 16;
+constexpr size_t kRecentPrograms = 6; // of one stage: the waves lag behind the registers
+
+class Walker
+{
+public:
+    Walker(const Shaders &shaders, bool print_markers) : shaders_(shaders), print_markers_(print_markers)
+    {
+    }
+
+    void run(Reader &reader)
+    {
+        while (reader.next())
+        {
+            const uint64_t raw = reader.raw;
+            switch (reader.packet)
+            {
+            case Packet::Unknown:
+                ++unknown_;
+                break;
+            case Packet::Header:
+                simd_ = {static_cast<unsigned>(bits(raw, 19, 20)), static_cast<unsigned>(bits(raw, 15, 18)),
+                         static_cast<unsigned>(bits(raw, 13, 15))};
+                break;
+            case Packet::Register:
+                set_register(static_cast<uint32_t>(bits(raw, 16, 32)), static_cast<uint32_t>(raw >> 32));
+                break;
+            case Packet::WaveStart:
+                if (is_traced(bits(raw, 7, 8), bits(raw, 8, 10), bits(raw, 10, 13)))
+                    start(bits(raw, 13, 18), raw, reader.time);
+                break;
+            case Packet::WaveEnd:
+                if (is_traced(bits(raw, 8, 9), bits(raw, 9, 11), bits(raw, 11, 14)))
+                    finish(waves_[bits(raw, 15, 20)], reader.time, true);
+                break;
+            case Packet::Instruction:
+            {
+                const auto code = static_cast<uint8_t>(bits(raw, 13, 20));
+                if (!is_foreign(code))
+                    add(bits(raw, 8, 13), Packet::Instruction, code, reader.time);
+                break;
+            }
+            case Packet::Vector:
+                add(bits(raw, 7, 12), Packet::Vector, 0, reader.time);
+                break;
+            case Packet::Immediate:
+                add(bits(raw, 7, 12), Packet::Immediate, 0, reader.time);
+                break;
+            case Packet::ImmediateMask:
+                for (int slot = 0; slot < kMaskSlots; ++slot)
+                    if (bits(raw, 8 + slot, 9 + slot))
+                        add(slot, Packet::ImmediateMask, 0, reader.time);
+                break;
+            default:
+                break;
+            }
+        }
+        for (Wave &wave : waves_)
+            finish(wave, reader.time, false);
+        length_ = reader.time;
+    }
+
+    // S  name  value
+    // P  address  waves  threads  cycles  packets  ambiguous  vector_meanwhile
+    // I  program  address  hits  cycles  vector_meanwhile  taken  empty
+    // W  program  wait  waited_for  hits  cycles
+    // With --markers, printed while reading:
+    // M  marker  user_data_register  value
+    // M  program  stage  address                           (0: a shader that is not in the table)
+    void print_results() const
+    {
+        std::printf("S\tlength\t%lld\nS\tunknown\t%llu\nS\tpackets\t%llu\nS\tplaced_packets\t%llu\nS\torphans\t%llu\n",
+                    static_cast<long long>(length_), count(unknown_), count(packets_), count(placed_packets_),
+                    count(orphans_));
+        std::printf("S\twaves\t%llu\nS\tplaced_waves\t%llu\nS\tunplaced_cycles\t%lld\nS\tvector\t%llu\n",
+                    count(waves_seen_), count(waves_placed_), static_cast<long long>(unplaced_cycles_), count(vector_));
+        const auto address = [&](int instruction)
+        { return count(instruction == kNone ? 0 : shaders_.instructions[instruction].address); };
+        for (const auto &[program, cost] : programs_)
+            std::printf("P\t%llx\t%llu\t%llu\t%lld\t%llu\t%llu\t%llu\n", address(program), count(cost.waves),
+                        count(cost.threads), static_cast<long long>(cost.cycles), count(cost.packets),
+                        count(cost.ambiguous), count(cost.vector_meanwhile));
+        for (const auto &[key, cost] : instructions_)
+            std::printf("I\t%llx\t%llx\t%llu\t%lld\t%llu\t%llu\t%llu\n", address(key[0]), address(key[1]),
+                        count(cost.hits), static_cast<long long>(cost.cycles), count(cost.vector_meanwhile),
+                        count(cost.taken), count(cost.empty));
+        for (const auto &[key, cost] : waits_)
+            std::printf("W\t%llx\t%llx\t%llx\t%llu\t%lld\n", address(key[0]), address(key[1]), address(key[2]),
+                        count(cost.hits), static_cast<long long>(cost.cycles));
+    }
+
+private:
+    // An instruction that raised a counter, and which of the wave's steps it was.
+    struct Open
+    {
+        size_t step = 0;
+        int instruction = kNone;
+    };
+
+    static unsigned long long count(uint64_t value)
+    {
+        return value;
+    }
+
+    bool is_traced(uint64_t array, uint64_t simd, uint64_t group) const
+    {
+        return array == simd_.array && simd == simd_.simd && group == simd_.group;
+    }
+
+    void set_register(uint32_t reg, uint32_t value)
+    {
+        constexpr uint32_t kPixelProgram = 0x2c08, kGeometryProgram = 0x2cc8, kComputeProgram = 0x2e0c;
+        constexpr uint32_t kUserData2 = 0xc342, kUserData3 = 0xc343;
+        constexpr unsigned kProgramShift = 8; // the registers hold the address without its lowest bits
+        if (print_markers_ && (reg == kUserData2 || reg == kUserData3))
+            std::printf("M\tmarker\t%u\t%x\n", reg == kUserData2 ? 2u : 3u, value);
+        const int stage = reg == kPixelProgram      ? kPixel
+                          : reg == kGeometryProgram ? kGeometry
+                          : reg == kComputeProgram  ? kCompute
+                                                    : kNone;
+        if (stage == kNone)
+            return;
+        const uint64_t entry = uint64_t{value} << kProgramShift;
+        const auto found = shaders_.program_at.find(entry & kProgramMask);
+        const Program *program = found == shaders_.program_at.end() ? nullptr : &shaders_.programs[found->second];
+        if (program && program->stage != stage)
+            program = nullptr;
+        if (print_markers_)
+            std::printf("M\tprogram\t%d\t%llx\n", stage,
+                        count(program ? shaders_.instructions[program->first].address : 0));
+        if (!program)
+            return;
+        auto &recent = recent_[stage];
+        recent.erase(std::remove(recent.begin(), recent.end(), program->first), recent.end());
+        recent.push_front(program->first);
+        if (recent.size() > kRecentPrograms)
+            recent.pop_back();
+    }
+
+    void start(uint64_t slot, uint64_t raw, int64_t time)
+    {
+        Wave &wave = waves_[slot];
+        finish(wave, time, false);
+        const uint64_t type = bits(raw, 18, 21);
+        wave.running = true;
+        wave.start = time;
+        wave.stage = type == 2 ? kGeometry : type == 6 ? kCompute : type == 0 || type == 7 ? kPixel : kNone;
+        wave.threads = static_cast<unsigned>(bits(raw, 25, 32));
+        wave.steps.clear();
+        wave.candidates.clear();
+        if (wave.stage != kNone)
+            wave.candidates.assign(recent_[wave.stage].begin(), recent_[wave.stage].end());
+    }
+
+    void add(uint64_t slot, Packet packet, uint8_t code, int64_t time)
+    {
+        Step step;
+        step.time = time;
+        step.packet = packet;
+        step.code = code;
+        step.vector_before = vector_;
+        vector_ += is_vector(step);
+        step.vector_after = vector_;
+        if (waves_[slot].running)
+            waves_[slot].steps.push_back(step);
+        else
+            ++orphans_;
+    }
+
+    int skip_silent(int instruction) const
+    {
+        // The next instruction always has a higher address (read_table), so this ends.
+        while (instruction != kNone && shaders_.instructions[instruction].kind == kSilent)
+            instruction = shaders_.instructions[instruction].next;
+        return instruction;
+    }
+
+    // The instructions of the wave if this program can have left all its packets, else false.
+    bool walk(const Wave &wave, int first, bool ended, std::vector<int> &path) const
+    {
+        path.clear();
+        int at = first;
+        for (const Step &step : wave.steps)
+        {
+            at = skip_silent(at);
+            if (at == kNone || !can_leave(shaders_.instructions[at].kind, step))
+                return false;
+            path.push_back(at);
+            const Instruction &instruction = shaders_.instructions[at];
+            const bool taken = step.packet == Packet::Instruction && step.code == kCodeJumpTaken;
+            at = taken ? instruction.jump : instruction.next;
+        }
+        at = skip_silent(at);
+        return !ended || (at != kNone && shaders_.instructions[at].kind == kEnd);
+    }
+
+    void finish(Wave &wave, int64_t time, bool ended)
+    {
+        if (!wave.running)
+            return;
+        wave.running = false;
+        ++waves_seen_;
+        packets_ += wave.steps.size();
+        int program = kNone;
+        bool ambiguous = false;
+        for (int candidate : wave.candidates)
+        {
+            if (!walk(wave, candidate, ended, program == kNone ? path_ : other_path_))
+                continue;
+            if (program != kNone)
+            {
+                ambiguous = true;
+                break;
+            }
+            program = candidate; // the latest one: the list begins with it
+        }
+        if (program == kNone || wave.steps.empty())
+        {
+            unplaced_cycles_ += time - wave.start;
+            return;
+        }
+        ++waves_placed_;
+        placed_packets_ += wave.steps.size();
+        ProgramCost &cost = programs_[program];
+        ++cost.waves;
+        cost.threads += wave.threads;
+        cost.cycles += time - wave.start;
+        cost.packets += wave.steps.size();
+        cost.ambiguous += ambiguous;
+        charge(wave, program, cost);
+    }
+
+    void charge(const Wave &wave, int program, ProgramCost &total)
+    {
+        std::array<std::deque<Open>, kCounters> open; // not yet waited for
+        int64_t before = wave.start;
+        uint64_t vector_before = wave.steps.front().vector_before; // nothing is known of the time before it
+        for (size_t i = 0; i < wave.steps.size(); ++i)
+        {
+            const Step &step = wave.steps[i];
+            const Instruction &instruction = shaders_.instructions[path_[i]];
+            const int64_t cycles = step.time - before;
+            Cost &cost = instructions_[{program, path_[i]}];
+            ++cost.hits;
+            cost.cycles += cycles;
+            cost.vector_meanwhile += step.vector_before - vector_before;
+            total.vector_meanwhile += step.vector_before - vector_before;
+            cost.taken += step.packet == Packet::Instruction && step.code == kCodeJumpTaken;
+            // A vector or memory instruction with no thread left is not carried out and leaves nothing to wait for.
+            const bool skipped = (step.packet == Packet::Immediate || step.packet == Packet::ImmediateMask) &&
+                                 instruction.kind != kInternal && instruction.kind != kBarrier;
+            cost.empty += skipped;
+            if (instruction.waits)
+                wait(instruction, program, path_[i], cycles, open);
+            if (instruction.counter != kNone && !skipped)
+                open[instruction.counter].push_back({i, path_[i]});
+            before = step.time;
+            vector_before = step.vector_after;
+        }
+    }
+
+    // The cycles go to the last issued of the instructions the wait may not leave open. With more than one counter
+    // another of them may have been the slowest; the stream does not say.
+    void wait(const Instruction &instruction, int program, int index, int64_t cycles,
+              std::array<std::deque<Open>, kCounters> &open)
+    {
+        Open target;
+        for (int counter = 0; counter < kCounters; ++counter)
+        {
+            const int left = instruction.wait_until[counter];
+            auto &queue = open[counter];
+            if (left == kNone || queue.size() <= static_cast<size_t>(left))
+                continue;
+            const size_t done = queue.size() - left;
+            if (target.instruction == kNone || queue[done - 1].step > target.step)
+                target = queue[done - 1];
+            queue.erase(queue.begin(), queue.begin() + static_cast<std::ptrdiff_t>(done));
+        }
+        WaitCost &cost = waits_[{program, index, target.instruction}];
+        ++cost.hits;
+        cost.cycles += cycles;
+    }
+
+    const Shaders &shaders_;
+    bool print_markers_;
+    TracedSimd simd_;
+    std::array<Wave, kSlots> waves_;
+    std::array<std::deque<int>, kStages> recent_;
+    std::vector<int> path_, other_path_;
+    std::map<int, ProgramCost> programs_;
+    std::map<std::array<int, 2>, Cost> instructions_;
+    std::map<std::array<int, 3>, WaitCost> waits_;
+    uint64_t unknown_ = 0, packets_ = 0, placed_packets_ = 0, orphans_ = 0, waves_seen_ = 0, waves_placed_ = 0;
+    uint64_t vector_ = 0;
+    int64_t unplaced_cycles_ = 0, length_ = 0;
+};
+
+std::vector<uint8_t> read_part(const char *path, uint64_t offset, uint64_t size)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file)
+        throw std::runtime_error(std::string("cannot read ") + path);
+    const auto length = static_cast<uint64_t>(file.tellg());
+    if (offset > length || size > length - offset)
+        throw std::runtime_error("the stream lies outside the file");
+    std::vector<uint8_t> data(size);
+    file.seekg(static_cast<std::streamoff>(offset));
+    if (!file.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(size)))
+        throw std::runtime_error("the stream cannot be read whole");
+    return data;
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    constexpr int kArguments = 5;
+    const bool markers = argc == kArguments + 1 && std::string(argv[kArguments]) == "--markers";
+    if (argc != kArguments && !markers)
+    {
+        std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers]\n";
+        return 2;
+    }
+    try
+    {
+        const Shaders shaders = read_table(argv[1]);
+        Reader reader(read_part(argv[2], std::stoull(argv[3]), std::stoull(argv[4])));
+        Walker walker(shaders, markers);
+        walker.run(reader);
+        walker.print_results();
+    }
+    catch (const std::exception &error)
+    {
+        std::cerr << "sqtt-hot: " << error.what() << '\n';
+        return 1;
+    }
+    return 0;
+}
