@@ -3,8 +3,11 @@
 The window is the longest CMDBUF_SUBMIT. Every wave of every traced shader engine is put on one timeline through
 the clock points of its stream. A contiguous stretch with at most ``--low`` percent of the slots filled (including
 stretches with no waves at all) is a place. The report names what passes ran just before and after it, what ran
-inside it, the last draw label before it, barriers and front-end events inside it. Pass names and the overlap figure
-are withheld as uncertain when the leave-one-out check or the share of waves with no certain pass is not good enough.
+inside it, the last draw label before it, barriers and front-end events inside it, the wave with the largest overlap
+with it and the wait lines written from 1 us before it until its end. Pass names, the longest wave's pass and the
+overlap figure are withheld as uncertain when the leave-one-out check or the share of waves with no certain pass is
+not good enough. The header and totals give the time at most ``--low`` percent full, and when ``--low`` is under 5
+also the total up to 5 percent.
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import hot, occupancy, pass_counters, spm, wave_timeline
+from . import hot, idle_places, occupancy, pass_counters, spm, wave_timeline
 from .models import CaptureSession, IdleOptions
 from .wave_timeline import IdleError
 
@@ -31,6 +34,7 @@ IDLE_NOTES = (
     "Moments with no shader work can be stretched by the capture overhead.",
     "This shows where shader work is absent; it does not predict what a change is worth. Measure with the change made.",
     '"No shader work" can still be raster setup, depth work, a copy or a clear.',
+    "A wait line shows what the front end had to wait for, not that it is the cause of the idle stretch.",
 )
 
 
@@ -576,7 +580,27 @@ def _build_places(
         entry["no_shader_work_us"] += place["no_shader_work_us"]
     pairs = sorted(pair_totals.values(), key=lambda item: (-item["duration_us"], item["before"], item["after"]))
     ordered = sorted(all_places, key=lambda place: (-place["duration_us"], place["begin_us"]))
-    return ordered[:top], len(all_places), pairs
+    selected = ordered[:top]
+    longest = idle_places.longest_waves(selected, timeline.spans, timeline.span_stages)
+    for place, wave in zip(selected, longest):
+        if wave is None:
+            place["longest_wave"] = None
+        else:
+            name = wave["pass"]
+            if not trusted or name is None:
+                shown = "uncertain"
+            else:
+                shown = _display_pass(name)
+            place["longest_wave"] = {
+                "pass": shown,
+                "stage": wave["stage"],
+                "overlap_us": wave["overlap_us"],
+                "duration_us": wave["duration_us"],
+            }
+        place["waits"] = idle_places.waits_in_place(
+            timeline.waits, place["begin_us"], place["begin_us"] + place["duration_us"]
+        )
+    return selected, len(all_places), pairs
 
 
 def _passes_table(
@@ -640,6 +664,11 @@ def idle_payload(session: CaptureSession, options: IdleOptions) -> dict[str, Any
     result = sweep(timeline.spans, (0.0, timeline.window_us), capacity, options.low)
     if result.peak_waves > capacity:
         raise IdleError(f"peak of {result.peak_waves} waves is above the capacity of {capacity} slots")
+    five_percent = (
+        sweep(timeline.spans, (0.0, timeline.window_us), capacity, 5.0)
+        if options.low < 5
+        else None
+    )
 
     check = timeline.leave_one_out
     leave_one_out_share = (check["ok"] / check["total"]) if check["total"] else 1.0
@@ -666,6 +695,22 @@ def idle_payload(session: CaptureSession, options: IdleOptions) -> dict[str, Any
         counters = {"available": False, "note": "No SPM counters in this capture."}
 
     overlap_us = result.overlap_us if trusted else None
+    totals: dict[str, Any] = {
+        "no_shader_work_us": result.no_wave_us,
+        "no_shader_work_share": result.no_wave_us / timeline.window_us if timeline.window_us else 0.0,
+        "low_us": result.low_us,
+        "low_share": result.low_us / timeline.window_us if timeline.window_us else 0.0,
+        "mean_waves": result.mean_waves,
+        "overlap_us": overlap_us,
+        "overlap_share": (overlap_us / timeline.window_us) if overlap_us is not None and timeline.window_us else None,
+        "wave_time_us": result.wave_time_us,
+        "uncertain_wave_time_us": result.uncertain_wave_time_us,
+        "uncertain_share": uncertain_share,
+        "peak_waves": result.peak_waves,
+    }
+    if five_percent is not None:
+        totals["low5_us"] = five_percent.low_us
+        totals["low5_share"] = five_percent.low_us / timeline.window_us if timeline.window_us else 0.0
     return {
         "file": str(session.path),
         "chip": hot.SUPPORTED_CHIP,
@@ -674,19 +719,7 @@ def idle_payload(session: CaptureSession, options: IdleOptions) -> dict[str, Any
         "active_cus": active_cus,
         "low_percent": options.low,
         "top": options.top,
-        "totals": {
-            "no_shader_work_us": result.no_wave_us,
-            "no_shader_work_share": result.no_wave_us / timeline.window_us if timeline.window_us else 0.0,
-            "low_us": result.low_us,
-            "low_share": result.low_us / timeline.window_us if timeline.window_us else 0.0,
-            "mean_waves": result.mean_waves,
-            "overlap_us": overlap_us,
-            "overlap_share": (overlap_us / timeline.window_us) if overlap_us is not None and timeline.window_us else None,
-            "wave_time_us": result.wave_time_us,
-            "uncertain_wave_time_us": result.uncertain_wave_time_us,
-            "uncertain_share": uncertain_share,
-            "peak_waves": result.peak_waves,
-        },
+        "totals": totals,
         "leave_one_out": {
             "same_neighbours": check["total"],
             "correct": check["ok"],
@@ -726,6 +759,25 @@ def _barrier_text(entry: dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
+def _longest_wave_text(wave: dict[str, Any] | None) -> str:
+    if wave is None:
+        return "longest wave: none"
+    return (
+        f"longest wave: {wave['pass']} {wave['stage']}, "
+        f"{wave['overlap_us']:.1f} us here of {wave['duration_us']:.1f} us"
+    )
+
+
+def _waits_text(waits: list[dict[str, Any]]) -> str:
+    if not waits:
+        return "no wait written here: the capture does not show the cause"
+    parts = [
+        f"{row['wait']} x{row['count']}, front end then quiet {row['front_end_quiet_us']:.1f} us"
+        for row in waits
+    ]
+    return "waits written here: " + "; ".join(parts)
+
+
 def _counter_lines(counters: dict[str, Any]) -> list[str]:
     if not counters.get("available"):
         return [counters.get("note", "SPM counters are unavailable.")]
@@ -762,6 +814,7 @@ def _counter_lines(counters: dict[str, Any]) -> list[str]:
             lines.append(f"    local video memory {rate / 1e6:.1f} MB/s over the sample length")
     if counters.get("note") and counters.get("available"):
         lines.append(counters["note"])
+    lines.append("Busy is high in almost every pass and tells them apart poorly.")
     return lines
 
 
@@ -770,17 +823,27 @@ def render_idle(payload: dict[str, Any]) -> str:
     window = payload["window_us"]
     low_percent = payload["low_percent"]
     check = payload["leave_one_out"]
-    lines = [
+    header = (
         f"{Path(payload['file']).name}: {totals['no_shader_work_us']:.1f} us without shader work "
-        f"({totals['no_shader_work_share']:.1%} of the {window:.2f} us submit window)",
+        f"({totals['no_shader_work_share']:.1%} of the {window:.2f} us submit window), "
+        f"{totals['low_us']:.1f} us ({totals['low_share']:.1%}) at most {low_percent}% of the slots"
+    )
+    if "low5_us" in totals:
+        header += f", {totals['low5_us']:.1f} us ({totals['low5_share']:.1%}) at most 5% of the slots"
+    lines = [
+        header,
         *(f"- {note}" for note in payload["notes"]),
         "",
         f"window {window:.2f} us, {payload['capacity']} slots ({payload['active_cus']} active CUs x 2 SIMDs x "
         f"{payload['capacity'] // max(1, payload['active_cus'] * 2)} wave slots)",
         f"  no shader work: {totals['no_shader_work_us']:.1f} us ({totals['no_shader_work_share']:.1%})",
         f"  at most {low_percent}% of the slots: {totals['low_us']:.1f} us ({totals['low_share']:.1%})",
-        f"  average waves: {totals['mean_waves']:.0f} of {payload['capacity']} slots; peak {totals['peak_waves']}",
     ]
+    if "low5_us" in totals:
+        lines.append(f"  at most 5% of the slots: {totals['low5_us']:.1f} us ({totals['low5_share']:.1%})")
+    lines.append(
+        f"  average waves: {totals['mean_waves']:.0f} of {payload['capacity']} slots; peak {totals['peak_waves']}"
+    )
     if totals["overlap_us"] is not None:
         lines.append(
             f"  waves of 2 or more certain passes at once: at least {totals['overlap_us']:.1f} us "
@@ -818,6 +881,8 @@ def render_idle(payload: dict[str, Any]) -> str:
                 else ""
             ),
         ]
+        lines.append("     " + _longest_wave_text(place.get("longest_wave")))
+        lines.append("     " + _waits_text(place.get("waits") or []))
         if events["no_shader_work_us"] > 0:
             lines.append(
                 f"     events in the no-shader-work part: {events['events']} "

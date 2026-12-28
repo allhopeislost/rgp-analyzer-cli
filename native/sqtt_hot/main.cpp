@@ -562,6 +562,9 @@ public:
     // With --markers, printed while reading:
     // M  marker  user_data_register  value
     // M  program  stage  address                           (0: a shader that is not in the table)
+    // With --waves, printed while reading:
+    // V  time  61                                          (front-end events, without the trace's own)
+    // F  time  event type                                  (writes of the event register, 0xff)
     // With --draws, printed while reading:
     // N  time  register  value
     void print_results() const
@@ -673,6 +676,9 @@ private:
             std::printf("T\t%lld\t%x\t%x\n", static_cast<long long>(now_), reg, value);
         if (draws_ && (reg == kNumIndices || reg == kNumInstances))
             std::printf("N\t%lld\t%x\t%x\n", static_cast<long long>(now_), reg, value);
+        // The low six bits of the event register name the front-end event.
+        if (waves_file_ && reg == 0xff)
+            std::printf("F\t%lld\t%u\n", static_cast<long long>(now_), value & 0x3f);
         if (print_markers_ && (reg == kUserData2 || reg == kUserData3))
         {
             std::printf("M\tmarker\t%u\t%x", reg == kUserData2 ? 2u : 3u, value);

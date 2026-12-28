@@ -1,9 +1,9 @@
 """Wave timeline of a gfx1100 RADV capture: stream clocks, waves and the pass of every wave.
 
 The walker in ``native/sqtt_hot`` writes one fixed record per wave when it is given ``--waves FILE``. This module
-reads those records and the walker's clock, event and marker lines, turns stream time into the GPU timestamp clock
-through the clock points the stream carries, and gives every wave the pass name of the draw or dispatch that last
-used its shader (or, for a wave on an untraced SIMD, the pass its neighbours agree on).
+reads those records and the walker's clock, event, wait and marker lines, turns stream time into the GPU timestamp
+clock through the clock points the stream carries, and gives every wave the pass name of the draw or dispatch that
+last used its shader (or, for a wave on an untraced SIMD, the pass its neighbours agree on).
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .hot import HotError, _WALK_SECONDS, _run, _threads
+from .idle_places import QUIET_GAPS, WAIT_TYPES
 from .pass_markers import marker_events
 
 #: One record: start stream time, end stream time (-1: never ended), program address (0: not followed or not
@@ -131,6 +132,50 @@ def parse_stream_text(text: str) -> tuple[
     return clock_points, writes, events, orphan_ends
 
 
+def parse_wait_lines(text: str) -> tuple[list[int], list[tuple[int, int]]]:
+    """Front-end write stream times in order and the wait writes among them from walker text output.
+
+    The front-end writes are the F lines (event register 0xff), M marker and M program lines. The second list holds
+    ``(index into the front-end write times, event type)`` for F lines of the wait types.
+    """
+    front_times: list[int] = []
+    waits: list[tuple[int, int]] = []
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if not fields:
+            continue
+        kind = fields[0]
+        if kind == "F" and len(fields) >= 3:
+            front_times.append(int(fields[1]))
+            wait_type = int(fields[2])
+            if wait_type in WAIT_TYPES:
+                waits.append((len(front_times) - 1, wait_type))
+        elif kind == "M" and len(fields) >= 5 and fields[1] in ("marker", "program"):
+            front_times.append(int(fields[4]))
+    return front_times, waits
+
+
+def wait_records(
+    front_times: list[int],
+    raw_waits: list[tuple[int, int]],
+    clock: "Clock",
+    ticks_per_us: float,
+) -> list[tuple[float, int, float]]:
+    """Wait lines as ``(time_us, event type, front_end_quiet_us)``.
+
+    The quiet figure is the longest gap between consecutive front-end writes from the wait write over the next four
+    front-end writes that follow it.
+    """
+    front_us = [clock.us_at(time, ticks_per_us) for time in front_times]
+    records: list[tuple[float, int, float]] = []
+    count = len(front_us)
+    for index, wait_type in raw_waits:
+        last = min(index + QUIET_GAPS, count - 1)
+        gaps = [front_us[position] - front_us[position - 1] for position in range(index + 1, last + 1)]
+        records.append((front_us[index], wait_type, max(gaps, default=0.0)))
+    return records
+
+
 def parse_wave_records(data: bytes):
     if len(data) % WAVE_RECORD_SIZE:
         raise IdleError("the waves file is truncated")
@@ -148,6 +193,9 @@ def _stage_of_type(wave_type: int) -> int:
     if wave_type == 6:
         return 2
     return 0
+
+
+_STAGE_NAMES = ("pixel", "geometry", "compute")
 
 
 def assign_passes(
@@ -270,6 +318,10 @@ class TimelineData:
     leave_one_out: dict[str, int] = field(default_factory=dict)
     #: Wave time in the window by (pass name, stage) and program address; address 0 holds the waves not followed.
     program_us: dict[tuple[str | None, int], dict[int, float]] = field(default_factory=dict)
+    #: ``pixel``, ``geometry`` or ``compute`` of each span, parallel to ``spans``.
+    span_stages: list[str] = field(default_factory=list)
+    #: Wait lines of the marker stream: (time us, event type, longest front-end gap after it in us).
+    waits: list[tuple[float, int, float]] = field(default_factory=list)
 
 
 def build_timeline(
@@ -286,10 +338,12 @@ def build_timeline(
     outputs = run_walker_waves(capture, streams, table, walker)
     window_us = (submit_end - submit_start) / ticks_per_us
     all_spans: list[tuple[float, float, str | None]] = []
+    all_stages: list[str] = []
     all_events: list[float] = []
     program_us: dict[tuple[str | None, int], dict[int, float]] = {}
     report_draws: list[tuple[float, str, int, tuple[int, ...], str | None]] = []
     report_barriers: list[tuple[str, float, Any, ...]] = []
+    report_waits: list[tuple[float, int, float]] = []
     have_report_markers = False
     engines: list[dict[str, Any]] = []
     total_check = 0
@@ -297,6 +351,7 @@ def build_timeline(
 
     for index, (text, data) in enumerate(outputs):
         clock_points, raw_writes, raw_events, orphan_ends = parse_stream_text(text)
+        front_times, raw_waits = parse_wait_lines(text)
         clock = Clock(clock_points, submit_start)
         writes = [
             (source, number, value, clock.us_at(time, ticks_per_us))
@@ -314,6 +369,7 @@ def build_timeline(
         if not have_report_markers and (draws or barriers):
             report_draws = draws
             report_barriers = barriers
+            report_waits = wait_records(front_times, raw_waits, clock, ticks_per_us)
             have_report_markers = True
 
         events = [
@@ -345,6 +401,7 @@ def build_timeline(
             if end_us > 0.0 and start_us < window_us and end_us > start_us:
                 left, right = max(start_us, 0.0), min(end_us, window_us)
                 all_spans.append((left, right, name))
+                all_stages.append(_STAGE_NAMES[_stage_of_type(wave_type)])
                 programs = program_us.setdefault((name, _stage_of_type(wave_type)), {})
                 programs[program] = programs.get(program, 0.0) + right - left
 
@@ -372,4 +429,6 @@ def build_timeline(
         engines=engines,
         leave_one_out={"total": total_check, "ok": total_ok},
         program_us=program_us,
+        span_stages=all_stages,
+        waits=report_waits,
     )

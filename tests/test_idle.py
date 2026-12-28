@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from rgp_analyzer_cli import hot, idle, pass_counters, wave_timeline
+from rgp_analyzer_cli import hot, idle, idle_places, pass_counters, wave_timeline
 from rgp_analyzer_cli.models import CaptureSession, IdleOptions
 from tests.test_hot import BASE, Stream, make_code
 
@@ -371,6 +371,115 @@ class EventTests(unittest.TestCase):
         self.assertEqual(entries[0]["flags"], ["ps_partial_flush", "flush_cb"])
 
 
+class PlaceDetailTests(unittest.TestCase):
+    def test_longest_wave_takes_the_largest_overlap_and_its_full_duration(self) -> None:
+        places = [{"begin_us": 1.0, "duration_us": 8.0}]
+        spans = [(0.0, 10.0, "P"), (1.0, 2.0, "Q")]
+        waves = idle_places.longest_waves(places, spans, ["pixel", "geometry"])
+        self.assertEqual(
+            waves,
+            [{"pass": "P", "stage": "pixel", "overlap_us": 8.0, "duration_us": 10.0}],
+        )
+        away = [{"begin_us": 20.0, "duration_us": 1.0}]
+        self.assertEqual(idle_places.longest_waves(away, spans, ["pixel", "geometry"]), [None])
+
+    def test_wait_window_covers_one_microsecond_before_the_begin(self) -> None:
+        waits = [
+            (8.9, 7, 9.0),
+            (9.0, 7, 2.0),
+            (10.0, 45, 3.0),
+            (13.5, 7, 4.0),
+            (14.0, 7, 8.0),
+        ]
+        rows = idle_places.waits_in_place(waits, 10.0, 14.0)
+        self.assertEqual(
+            rows,
+            [
+                {"wait": "compute (CS_PARTIAL_FLUSH)", "count": 2, "front_end_quiet_us": 4.0},
+                {"wait": "colour (FLUSH_AND_INV_CB_DATA_TS)", "count": 1, "front_end_quiet_us": 3.0},
+            ],
+        )
+        self.assertEqual(idle_places.waits_in_place(waits, 20.0, 21.0), [])
+
+    def test_places_carry_longest_wave_and_waits_and_render_them(self) -> None:
+        spans = [(0.0, 10.0, "P")]
+        result = idle.sweep(spans, (0.0, 10.0), 100, 5)
+        timeline = wave_timeline.TimelineData(
+            window_us=10.0,
+            spans=spans,
+            events=[],
+            draws=[],
+            barriers=[],
+            engines=[],
+            leave_one_out={},
+            span_stages=["compute"],
+            waits=[(4.0, 7, 2.5)],
+        )
+        places, total, _ = idle._build_places(result, timeline, True, 10, [])
+        self.assertEqual(total, 1)
+        place = places[0]
+        self.assertEqual(
+            place["longest_wave"],
+            {"pass": "P", "stage": "compute", "overlap_us": 10.0, "duration_us": 10.0},
+        )
+        self.assertEqual(
+            place["waits"],
+            [{"wait": "compute (CS_PARTIAL_FLUSH)", "count": 1, "front_end_quiet_us": 2.5}],
+        )
+        self.assertEqual(
+            idle._longest_wave_text(place["longest_wave"]),
+            "longest wave: P compute, 10.0 us here of 10.0 us",
+        )
+        self.assertEqual(
+            idle._waits_text(place["waits"]),
+            "waits written here: compute (CS_PARTIAL_FLUSH) x1, front end then quiet 2.5 us",
+        )
+        self.assertEqual(idle._longest_wave_text(None), "longest wave: none")
+        self.assertEqual(
+            idle._waits_text([]),
+            "no wait written here: the capture does not show the cause",
+        )
+        untrusted, _, _ = idle._build_places(result, timeline, False, 10, [])
+        self.assertEqual(untrusted[0]["longest_wave"]["pass"], "uncertain")
+        self.assertEqual(untrusted[0]["longest_wave"]["stage"], "compute")
+
+    def test_wait_lines_come_from_the_marker_stream_with_four_following_gaps(self) -> None:
+        text = (
+            "C\t0\t0\nC\t16\t16\nF\t1\t7\nM\tmarker\t2\t3\t2\nM\tmarker\t3\t7\t3\n"
+            "F\t4\t53\nF\t8\t53\nF\t15\t53\n"
+        )
+        with mock.patch.object(wave_timeline, "run_walker_waves", return_value=[(text, b"")]):
+            timeline = wave_timeline.build_timeline(
+                Path("capture"), [(0, 1)], [0], "", Path("walker"), 0, 16, 1.0
+            )
+        self.assertEqual(timeline.waits, [(1.0, 7, 4.0)])
+        self.assertGreater(len(timeline.barriers), 0)
+
+    def test_wait_lines_come_only_from_the_marker_stream(self) -> None:
+        first = "C\t0\t0\nC\t10\t10\nF\t1\t7\n"
+        second = (
+            "C\t0\t0\nC\t10\t10\nF\t2\t45\nM\tmarker\t2\t3\t3\nM\tmarker\t3\t7\t4\nF\t5\t53\n"
+        )
+        with mock.patch.object(wave_timeline, "run_walker_waves", return_value=[(first, b""), (second, b"")]):
+            timeline = wave_timeline.build_timeline(
+                Path("capture"), [(0, 1), (1, 2)], [0, 0], "", Path("walker"), 0, 10, 1.0
+            )
+        self.assertEqual(timeline.waits, [(2.0, 45, 1.0)])
+
+    def test_timeline_spans_carry_their_stage(self) -> None:
+        text = "C\t0\t0\nC\t10\t10\n"
+        waves = b"".join(
+            wave_timeline.WAVE_RECORD.pack(start, end, 0x100, wave_type << 16)
+            for start, end, wave_type in ((0, 2, 0), (2, 4, 2), (4, 6, 6))
+        )
+        with mock.patch.object(wave_timeline, "run_walker_waves", return_value=[(text, waves)]):
+            timeline = wave_timeline.build_timeline(
+                Path("capture"), [(0, 1)], [0], "", Path("walker"), 0, 10, 1.0
+            )
+        self.assertEqual([span[:2] for span in timeline.spans], [(0.0, 2.0), (2.0, 4.0), (4.0, 6.0)])
+        self.assertEqual(timeline.span_stages, ["pixel", "geometry", "compute"])
+
+
 class CompilerCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -442,6 +551,20 @@ class WalkerWaveTests(CompilerCase):
         outputs, _ = self.run_streams(stream.data())
         _clock_points, _writes, events, _orphans = wave_timeline.parse_stream_text(outputs[0][0])
         self.assertEqual(events, [30])
+
+    def test_event_register_writes_become_wait_lines(self) -> None:
+        stream = ClockStream()
+        stream.clock(1000)
+        stream.gap(10)
+        stream.register(0xFF, 0x07)
+        stream.gap(90)
+        stream.clock(2000)
+        outputs, _ = self.run_streams(stream.data())
+        text, _ = outputs[0]
+        self.assertIn("F\t10\t7", text)
+        front_times, waits = wave_timeline.parse_wait_lines(text)
+        self.assertEqual(front_times, [10])
+        self.assertEqual(waits, [(0, 7)])
 
     def test_wave_record_carries_simd_type_threads(self) -> None:
         stream = ClockStream()
@@ -571,6 +694,16 @@ class CounterTests(unittest.TestCase):
         )
         self.assertEqual(result["control"]["zero_wave_samples"], 3)
 
+    def test_busy_line_is_explained(self) -> None:
+        lines = idle._counter_lines(
+            {
+                "available": True,
+                "control": {"zero_l0_requests": 0, "zero_wave_samples": 0, "share": 1.0},
+                "passes": {},
+            }
+        )
+        self.assertIn("Busy is high in almost every pass and tells them apart poorly.", lines)
+
     def test_failed_zero_wave_control_is_refused(self) -> None:
         requests = [0.0] * 14
         requests[10] = 5.0
@@ -675,6 +808,7 @@ class RefusalTests(CompilerCase):
         self.assertIn("No SPM counters", text)
         self.assertIn("overlap not shown: pass names are uncertain", text)
         self.assertIn("pass names uncertain", text)
+        self.assertIn("A wait line shows what the front end had to wait for", text)
 
     def places_stream(self) -> bytes:
         stream = ClockStream()
@@ -719,6 +853,8 @@ class RefusalTests(CompilerCase):
         self.assertEqual(first["barriers"][0]["flags"], ["ps_partial_flush", "flush_cb"])
         self.assertEqual(first["events"]["events"], 0)
         self.assertEqual(first["events"]["work"], "nothing seen")
+        self.assertIsNone(first["longest_wave"])
+        self.assertEqual(first["waits"], [])
         self.assertEqual(second["events"]["events"], 1)
         self.assertAlmostEqual(second["events"]["events_per_us_per_engine"], 0.5)
         self.assertAlmostEqual(second["events"]["longest_silence_us"], 1.5)
@@ -740,6 +876,8 @@ class RefusalTests(CompilerCase):
         self.assertIn("barriers inside: 1", text)
         self.assertIn("start reason 7", text)
         self.assertIn("ps_partial_flush, flush_cb", text)
+        self.assertIn("longest wave: none", text)
+        self.assertIn("no wait written here: the capture does not show the cause", text)
         self.assertIn(
             "events in the no-shader-work part: 1 (0.50/us per engine), longest silence 1.50 us - nothing seen", text
         )
@@ -749,6 +887,36 @@ class RefusalTests(CompilerCase):
         short = self.idle_for([data], report=report, options=IdleOptions(helper=self.walker, top=1))
         self.assertEqual(len(short["places"]), 1)
         self.assertIn("longest 1 of 2", idle.render_idle(short))
+
+    def test_low_three_also_shows_the_five_percent_total(self) -> None:
+        stream = ClockStream()
+        stream.clock(1000)
+        for simd_index in (0, 1):
+            for slot in (0, 1):
+                stream.start(slot=slot, simd=(0, 0, simd_index), wave_type=0, threads=64)
+        stream.gap(100)
+        stream.clock(2000)
+        for simd_index in (0, 1):
+            for slot in (0, 1):
+                stream.end(slot=slot, simd=(0, 0, simd_index))
+        data = stream.data()
+        report = make_report([data], wavefronts_per_simd=50)
+        three = self.idle_for([data], report=report, options=IdleOptions(helper=self.walker, low=3))
+        self.assertAlmostEqual(three["totals"]["low_us"], 0.0)
+        self.assertAlmostEqual(three["totals"]["low5_us"], 10.0)
+        self.assertAlmostEqual(three["totals"]["low5_share"], 1.0)
+        header = idle.render_idle(three).splitlines()[0]
+        self.assertIn("0.0 us (0.0%) at most 3% of the slots", header)
+        self.assertIn("10.0 us (100.0%) at most 5% of the slots", header)
+        five = self.idle_for([data], report=report)
+        self.assertNotIn("low5_us", five["totals"])
+        self.assertEqual(idle.render_idle(five).splitlines()[0].count("at most 5% of the slots"), 1)
+        self.assertEqual(five["places_total"], 1)
+        wave = five["places"][0]["longest_wave"]
+        self.assertEqual(wave["stage"], "pixel")
+        self.assertAlmostEqual(wave["overlap_us"], 10.0)
+        self.assertAlmostEqual(wave["duration_us"], 10.0)
+        self.assertEqual(five["places"][0]["waits"], [])
 
     def test_pairs_add_up_duration_and_no_shader_work_and_sort_by_duration(self) -> None:
         spans = [
