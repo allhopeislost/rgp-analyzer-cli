@@ -49,8 +49,8 @@ class ClockStream(Stream):
         array, group, simd_index = simd
         self.put(0x15 | array << 8 | simd_index << 9 | group << 11 | slot << 15, 20)
 
-    def event(self, code: int = 0x61) -> None:
-        self.put(code, 24 if code == 0x61 else 32)
+    def event(self, code: int = 0x61, event_type: int = 0) -> None:
+        self.put(code | event_type << 18, 24 if code == 0x61 else 32)
 
 
 def make_report(
@@ -421,12 +421,27 @@ class WalkerWaveTests(CompilerCase):
         text, data = outputs[0]
         clock_points, _writes, events, orphans = wave_timeline.parse_stream_text(text)
         self.assertEqual(clock_points, [(0, 1000), (100, 2000)])
-        self.assertEqual(len(events), 2)
+        self.assertEqual(events, [20])
         self.assertEqual(orphans, 1)
         records = list(wave_timeline.parse_wave_records(data))
         self.assertEqual(len(records), 1)
         start, end, program, simd, wave_type, threads = records[0]
         self.assertEqual((start, end, program, simd, wave_type, threads), (0, 100, 0, 0, 0, 64))
+
+    def test_only_hardware_events_are_counted(self) -> None:
+        stream = ClockStream()
+        stream.clock(1000)
+        stream.gap(10)
+        stream.event(0xE1, event_type=0)
+        stream.gap(10)
+        stream.event(0x61, event_type=51)
+        stream.gap(10)
+        stream.event(0x61, event_type=40)
+        stream.gap(70)
+        stream.clock(2000)
+        outputs, _ = self.run_streams(stream.data())
+        _clock_points, _writes, events, _orphans = wave_timeline.parse_stream_text(outputs[0][0])
+        self.assertEqual(events, [30])
 
     def test_wave_record_carries_simd_type_threads(self) -> None:
         stream = ClockStream()

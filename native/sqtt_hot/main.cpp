@@ -525,9 +525,14 @@ public:
                         add(slot, Packet::ImmediateMask, 0, reader.time);
                 break;
             case Packet::Other:
-                if (waves_file_ && ((raw & 0xff) == 0x61 || (raw & 0xff) == 0xe1))
+            {
+                // Event 0x61 only, without the capture's own trace start, stop and finish events. The 0xe1 packets
+                // are events of the capture's markers themselves, not front-end work.
+                const uint64_t event_type = (raw >> 18) & 0x3f;
+                if (waves_file_ && (raw & 0xff) == 0x61 && event_type != 51 && event_type != 52 && event_type != 55)
                     std::printf("V\t%lld\t%02llx\n", static_cast<long long>(reader.time), count(raw & 0xff));
                 break;
+            }
             default:
                 break;
             }
