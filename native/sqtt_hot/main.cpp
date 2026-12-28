@@ -1,11 +1,12 @@
 // Ties every instruction packet of a gfx11 thread trace stream to an instruction of its shader.
 //
-//   sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE] [--paths]
+//   sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE] [--paths] [--draws]
 //
 // TABLE is written by hot.py; OFFSET and SIZE say where in FILE the stream of one shader engine is. The result goes
 // to standard output as lines of tab-separated fields; the first field says what a line is (see print_results).
 // --paths adds per-program wave groups by the first-visit outcomes of conditional branches (lines G and J) and the
 // target-scissor register writes (line T).
+// --draws adds the writes to the draw size registers VGT_NUM_INDICES and VGT_NUM_INSTANCES (line N).
 //
 // The packet layout follows AMD's rocprof-trace-decoder (MIT, ROCm/rocm-systems). The way from a packet to an
 // instruction is our own: the program registers in the stream give the entry points, and a wave belongs to the
@@ -450,8 +451,8 @@ constexpr size_t kRecentPrograms = 6; // of one stage: the waves lag behind the 
 class Walker
 {
 public:
-    Walker(const Shaders &shaders, bool print_markers, std::FILE *waves_file, bool paths)
-        : shaders_(shaders), print_markers_(print_markers), waves_file_(waves_file), paths_(paths),
+    Walker(const Shaders &shaders, bool print_markers, std::FILE *waves_file, bool paths, bool draws)
+        : shaders_(shaders), print_markers_(print_markers), waves_file_(waves_file), paths_(paths), draws_(draws),
           branch_seen_(shaders.instructions.size(), 0)
     {
     }
@@ -556,6 +557,8 @@ public:
     // With --markers, printed while reading:
     // M  marker  user_data_register  value
     // M  program  stage  address                           (0: a shader that is not in the table)
+    // With --draws, printed while reading:
+    // N  time  register  value
     void print_results() const
     {
         std::printf("S\tlength\t%lld\nS\tunknown\t%llu\nS\tpackets\t%llu\nS\tplaced_packets\t%llu\nS\torphans\t%llu\n",
@@ -659,9 +662,12 @@ private:
         constexpr uint32_t kPixelProgram = 0x2c08, kGeometryProgram = 0x2cc8, kComputeProgram = 0x2e0c;
         constexpr uint32_t kUserData2 = 0xc342, kUserData3 = 0xc343;
         constexpr uint32_t kWindowScissorBr = 0xa082, kViewportScissorTl = 0xa094, kViewportScissorBr = 0xa095;
+        constexpr uint32_t kNumIndices = 0xc24c, kNumInstances = 0xc24d;
         constexpr unsigned kProgramShift = 8; // the registers hold the address without its lowest bits
         if (paths_ && (reg == kWindowScissorBr || reg == kViewportScissorTl || reg == kViewportScissorBr))
             std::printf("T\t%lld\t%x\t%x\n", static_cast<long long>(now_), reg, value);
+        if (draws_ && (reg == kNumIndices || reg == kNumInstances))
+            std::printf("N\t%lld\t%x\t%x\n", static_cast<long long>(now_), reg, value);
         if (print_markers_ && (reg == kUserData2 || reg == kUserData3))
         {
             std::printf("M\tmarker\t%u\t%x", reg == kUserData2 ? 2u : 3u, value);
@@ -918,6 +924,7 @@ private:
     bool print_markers_;
     std::FILE *waves_file_;
     bool paths_;
+    bool draws_;
     std::vector<uint32_t> branch_seen_;
     uint32_t branch_epoch_ = 0;
     TracedSimd simd_;
@@ -958,11 +965,12 @@ int main(int argc, char **argv)
     constexpr int kArguments = 5;
     if (argc < kArguments)
     {
-        std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE] [--paths]\n";
+        std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE] [--paths] [--draws]\n";
         return 2;
     }
     bool markers = false;
     bool paths = false;
+    bool draws = false;
     std::string waves_path;
     for (int index = kArguments; index < argc; ++index)
     {
@@ -971,11 +979,13 @@ int main(int argc, char **argv)
             markers = true;
         else if (option == "--paths")
             paths = true;
+        else if (option == "--draws")
+            draws = true;
         else if (option == "--waves" && index + 1 < argc)
             waves_path = argv[++index];
         else
         {
-            std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE] [--paths]\n";
+            std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE] [--paths] [--draws]\n";
             return 2;
         }
     }
@@ -990,7 +1000,7 @@ int main(int argc, char **argv)
             if (!waves_file)
                 throw std::runtime_error("cannot write " + waves_path);
         }
-        Walker walker(shaders, markers, waves_file, paths);
+        Walker walker(shaders, markers, waves_file, paths, draws);
         walker.run(reader);
         if (waves_file && std::fclose(waves_file) != 0)
         {
