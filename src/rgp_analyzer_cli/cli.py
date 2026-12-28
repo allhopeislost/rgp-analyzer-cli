@@ -8,6 +8,7 @@ from pathlib import Path
 from .compare import compare_v1_v2
 from .hot import STAGES, HotError, hot_payload, render_hot
 from .idle import IdleError, idle_payload, render_idle
+from .passes import PassesError, passes_payload, render_passes
 from .metrics_reference import (
     metrics_reference_payload,
     render_metrics_reference_markdown,
@@ -19,6 +20,7 @@ from .models import (
     DispatchIsaOptions,
     HotOptions,
     IdleOptions,
+    PassesOptions,
     ShaderFocusOptions,
     TriageOptions,
 )
@@ -112,6 +114,15 @@ def _build_parser() -> argparse.ArgumentParser:
     idle_parser.add_argument("--helper", type=Path, default=None, help="another build of native/sqtt_hot")
     idle_parser.add_argument("--build-helper", action="store_true", help="build native/sqtt_hot again first")
     idle_parser.add_argument("--isa-tool", default=None, help="another llvm-objdump")
+
+    passes_parser = subparsers.add_parser(
+        "passes",
+        help="every pass and shader of a gfx1100 RADV capture, with early exits and estimated layers",
+    )
+    add_capture(passes_parser)
+    passes_parser.add_argument("--helper", type=Path, default=None, help="another build of native/sqtt_hot")
+    passes_parser.add_argument("--build-helper", action="store_true", help="build native/sqtt_hot again first")
+    passes_parser.add_argument("--isa-tool", default=None, help="another llvm-objdump")
 
     trace_quality_parser = subparsers.add_parser("trace-quality")
     add_capture(trace_quality_parser)
@@ -434,6 +445,24 @@ def main() -> int:
         if args.as_json:
             return _json_output(payload)
         print(render_idle(payload))
+        return 0
+
+    if args.command == "passes":
+        try:
+            payload = passes_payload(
+                session,
+                PassesOptions(
+                    helper=args.helper,
+                    build_helper=args.build_helper,
+                    isa_tool=args.isa_tool,
+                ),
+            )
+        except PassesError as error:
+            print(f"rgp-analyzer passes: {error}", file=sys.stderr)
+            return 1
+        if args.as_json:
+            return _json_output(payload)
+        print(render_passes(payload))
         return 0
 
     if args.command == "trace-quality":

@@ -120,6 +120,9 @@ Heavy commands (`decode-sqtt`, `dispatch-isa-map`, `shader-triage`) now cache JS
   Places with no shader work (or at most `--low` percent of the slots filled) in a gfx1100 RADV capture, with the
   passes before and after, the last draw label, barriers and front-end events there, and SPM counters per pass when
   the capture has `DERIVED_SPM_DB`. See below.
+- `passes`
+  Every pass and shader of a gfx1100 RADV capture, sorted by share of the wave cycles, with early exits of
+  conditional branches and estimated layers for pixel passes. See below.
 - `trace-quality`
   The capture-level evidence report. It lists chunk IDs/versions/sizes, ASIC identity and the active SE/CU mask,
   submit classification (main frame vs startup/upload), SQTT stream coverage, optional native decode quality,
@@ -225,6 +228,37 @@ Refused (exit code 1): another chip; no submit timestamp; a stream that does not
 last clock point; fewer traced active shader engines than `cu_mask` has; an engine with waves on fewer SIMDs than
 active CUs times 2; over 0.1 % waves without end or ends without start; a peak above capacity; a non-monotonic
 clock; or a failed zero-wave L0 control. Meaning of each figure: this section.
+
+## Every pass and shader: `passes`
+
+```bash
+rgp-analyzer passes capture.rgp                  # one row per pass and shader, sorted by wave cycles
+rgp-analyzer passes capture.rgp --json           # for a script
+```
+
+For RADV captures of gfx1100 with instruction timing. The list covers all passes and shaders that ran, not only the
+dearest: one row per pass and shader, sorted by share of the wave cycles. The share is the same wave-cycle measure
+as `hot`, not milliseconds.
+
+Early exits group the waves of a shader by the outcome of every conditional branch at its **first** visit. A jump
+outcome is an early exit when it is taken by at least 1 % of the shader's waves, its average remaining instructions
+after the jump are at most one third of the other outcome's, and the difference is at least 10 % of the other side's
+average wave length. A wave belongs to its first early exit in execution order, so the exits and `ran on` exclude
+each other and add up to 100 %. Each exit names the jump, whether it was taken, its share of waves and cycles, and
+its average instructions a wave against the other side. A taken exit says `leaves early`; a not-taken one says
+`takes the short path`. Whether the skipped work is unnecessary can only be told from the source code.
+
+For pixel passes, `layers` divides the threads of all pixel waves with a certain pass name (all SIMDs, no sampling)
+by the target size from the stream: the viewport scissor TL/BR (`0xa094`/`0xa095`) or, when absent, the window
+scissor BR (`0xa082`, decoded as `y << 16 | x`). A pass with one target size has a ratio; with more than one size
+its sizes are shown and there is no ratio. The reference point is the median threads per pixel of passes with
+exactly one pixel draw over the whole target (expected 1.00 to 1.05); it checks that the scale is right and is not
+a divisor. Without a reference, or when it deviates more than 10 % from 1, layer counts are withheld and only the
+ratio to the largest full-screen pass (among those reference passes) is shown. A pass with
+more than one render pass begin marker reports how many renderings it has, because all targets count together.
+The figures are estimates: threads include helper pixels and small triangles raise the figure; pixels rejected
+early by the depth test do not count; MSAA and sample shading cannot be seen in the stream. Geometry rows do not
+show threads or layers. The share of pixel wave time with an uncertain pass name is reported.
 
 ## Trace quality and SPM
 

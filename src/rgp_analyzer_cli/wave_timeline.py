@@ -224,6 +224,7 @@ def run_walker_waves(
     streams: list[tuple[int, int]],
     table: str,
     walker: Path,
+    extra_arguments: list[str] | None = None,
 ) -> list[tuple[str, bytes]]:
     """Run the walker with --markers --waves on every stream; return its text and wave records per stream."""
     try:
@@ -243,6 +244,7 @@ def run_walker_waves(
                     "--markers",
                     "--waves",
                     str(waves_path),
+                    *(extra_arguments or []),
                 ]
                 result = _run(command, _WALK_SECONDS)
                 if result.returncode:

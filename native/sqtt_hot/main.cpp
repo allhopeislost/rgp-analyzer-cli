@@ -1,9 +1,11 @@
 // Ties every instruction packet of a gfx11 thread trace stream to an instruction of its shader.
 //
-//   sqtt-hot TABLE FILE OFFSET SIZE [--markers]
+//   sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE] [--paths]
 //
 // TABLE is written by hot.py; OFFSET and SIZE say where in FILE the stream of one shader engine is. The result goes
 // to standard output as lines of tab-separated fields; the first field says what a line is (see print_results).
+// --paths adds per-program wave groups by the first-visit outcomes of conditional branches (lines G and J) and the
+// target-scissor register writes (line T).
 //
 // The packet layout follows AMD's rocprof-trace-decoder (MIT, ROCm/rocm-systems). The way from a packet to an
 // instruction is our own: the program registers in the stream give the entry points, and a wave belongs to the
@@ -393,6 +395,39 @@ struct ProgramCost
     uint64_t vector_meanwhile = 0;
 };
 
+// Waves of one program grouped by every conditional branch outcome at its first visit, in execution order.
+struct PathGroup
+{
+    uint64_t waves = 0;
+    int64_t cycles = 0;
+    uint64_t packets = 0;
+};
+
+struct JumpKey
+{
+    int program = kNone;
+    int instruction = kNone;
+    bool taken = false;
+
+    bool operator<(const JumpKey &other) const
+    {
+        if (program != other.program)
+            return program < other.program;
+        if (instruction != other.instruction)
+            return instruction < other.instruction;
+        return taken < other.taken;
+    }
+};
+
+struct JumpOutcome
+{
+    uint64_t waves = 0;
+    int64_t cycles = 0;
+    uint64_t packets = 0;
+    uint64_t rest_packets = 0;
+    int64_t rest_cycles = 0;
+};
+
 struct WaitCost
 {
     uint64_t hits = 0;
@@ -415,8 +450,9 @@ constexpr size_t kRecentPrograms = 6; // of one stage: the waves lag behind the 
 class Walker
 {
 public:
-    Walker(const Shaders &shaders, bool print_markers, std::FILE *waves_file)
-        : shaders_(shaders), print_markers_(print_markers), waves_file_(waves_file)
+    Walker(const Shaders &shaders, bool print_markers, std::FILE *waves_file, bool paths)
+        : shaders_(shaders), print_markers_(print_markers), waves_file_(waves_file), paths_(paths),
+          branch_seen_(shaders.instructions.size(), 0)
     {
     }
 
@@ -540,6 +576,8 @@ public:
         for (const auto &[key, cost] : waits_)
             std::printf("W\t%llx\t%llx\t%llx\t%llu\t%lld\n", address(key[0]), address(key[1]), address(key[2]),
                         count(cost.hits), static_cast<long long>(cost.cycles));
+        if (paths_)
+            print_paths();
     }
 
 private:
@@ -620,7 +658,10 @@ private:
     {
         constexpr uint32_t kPixelProgram = 0x2c08, kGeometryProgram = 0x2cc8, kComputeProgram = 0x2e0c;
         constexpr uint32_t kUserData2 = 0xc342, kUserData3 = 0xc343;
+        constexpr uint32_t kWindowScissorBr = 0xa082, kViewportScissorTl = 0xa094, kViewportScissorBr = 0xa095;
         constexpr unsigned kProgramShift = 8; // the registers hold the address without its lowest bits
+        if (paths_ && (reg == kWindowScissorBr || reg == kViewportScissorTl || reg == kViewportScissorBr))
+            std::printf("T\t%lld\t%x\t%x\n", static_cast<long long>(now_), reg, value);
         if (print_markers_ && (reg == kUserData2 || reg == kUserData3))
         {
             std::printf("M\tmarker\t%u\t%x", reg == kUserData2 ? 2u : 3u, value);
@@ -751,7 +792,75 @@ private:
         cost.cycles += time - wave.start;
         cost.packets += wave.steps.size();
         cost.ambiguous += ambiguous;
+        if (paths_)
+            record_path(wave, program, time);
         charge(wave, program, cost);
+    }
+
+    void record_path(const Wave &wave, int program, int64_t time)
+    {
+        ++branch_epoch_;
+        if (branch_epoch_ == 0)
+        {
+            std::fill(branch_seen_.begin(), branch_seen_.end(), 0);
+            branch_epoch_ = 1;
+        }
+        const uint64_t wave_packets = wave.steps.size();
+        const int64_t wave_cycles = time - wave.start;
+        std::vector<std::pair<int, bool>> key;
+        for (size_t i = 0; i < wave.steps.size(); ++i)
+        {
+            const int instruction = path_[i];
+            if (shaders_.instructions[instruction].kind != kBranch)
+                continue;
+            if (branch_seen_[instruction] == branch_epoch_)
+                continue;
+            branch_seen_[instruction] = branch_epoch_;
+            const Step &step = wave.steps[i];
+            const bool taken = step.packet == Packet::Instruction && step.code == kCodeJumpTaken;
+            key.push_back({instruction, taken});
+            JumpOutcome &outcome = jump_outcomes_[{program, instruction, taken}];
+            ++outcome.waves;
+            outcome.cycles += wave_cycles;
+            outcome.packets += wave_packets;
+            outcome.rest_packets += wave_packets - 1 - i;
+            outcome.rest_cycles += time - step.time;
+        }
+        PathGroup &group = path_groups_[program][key];
+        ++group.waves;
+        group.cycles += wave_cycles;
+        group.packets += wave_packets;
+    }
+
+    void print_paths() const
+    {
+        // G  program  waves  cycles  packets  first-visit branch outcomes (address:taken,...)
+        // J  program  jump  taken  waves  cycles  packets  remaining_packets  remaining_cycles
+        const auto program_address = [&](int program)
+        { return count(shaders_.instructions[program].address); };
+        for (const auto &[program, groups] : path_groups_)
+        {
+            for (const auto &[key, cost] : groups)
+            {
+                std::printf("G\t%llx\t%llu\t%lld\t%llu\t", program_address(program), count(cost.waves),
+                            static_cast<long long>(cost.cycles), count(cost.packets));
+                for (size_t i = 0; i < key.size(); ++i)
+                {
+                    if (i)
+                        std::printf(",");
+                    std::printf("%llx:%d", count(shaders_.instructions[key[i].first].address),
+                                key[i].second ? 1 : 0);
+                }
+                std::printf("\n");
+            }
+        }
+        for (const auto &[key, cost] : jump_outcomes_)
+        {
+            std::printf("J\t%llx\t%llx\t%d\t%llu\t%lld\t%llu\t%llu\t%lld\n", program_address(key.program),
+                        count(shaders_.instructions[key.instruction].address), key.taken ? 1 : 0,
+                        count(cost.waves), static_cast<long long>(cost.cycles), count(cost.packets),
+                        count(cost.rest_packets), static_cast<long long>(cost.rest_cycles));
+        }
     }
 
     void charge(const Wave &wave, int program, ProgramCost &total)
@@ -808,6 +917,9 @@ private:
     const Shaders &shaders_;
     bool print_markers_;
     std::FILE *waves_file_;
+    bool paths_;
+    std::vector<uint32_t> branch_seen_;
+    uint32_t branch_epoch_ = 0;
     TracedSimd simd_;
     int64_t now_ = 0;
     std::array<Wave, kSlots> waves_;
@@ -817,6 +929,8 @@ private:
     std::map<int, ProgramCost> programs_;
     std::map<std::array<int, 2>, Cost> instructions_;
     std::map<std::array<int, 3>, WaitCost> waits_;
+    std::map<int, std::map<std::vector<std::pair<int, bool>>, PathGroup>> path_groups_;
+    std::map<JumpKey, JumpOutcome> jump_outcomes_;
     uint64_t unknown_ = 0, packets_ = 0, placed_packets_ = 0, orphans_ = 0, waves_seen_ = 0, waves_placed_ = 0;
     uint64_t vector_ = 0;
     int64_t unplaced_cycles_ = 0, length_ = 0;
@@ -844,21 +958,24 @@ int main(int argc, char **argv)
     constexpr int kArguments = 5;
     if (argc < kArguments)
     {
-        std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE]\n";
+        std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE] [--paths]\n";
         return 2;
     }
     bool markers = false;
+    bool paths = false;
     std::string waves_path;
     for (int index = kArguments; index < argc; ++index)
     {
         const std::string option = argv[index];
         if (option == "--markers")
             markers = true;
+        else if (option == "--paths")
+            paths = true;
         else if (option == "--waves" && index + 1 < argc)
             waves_path = argv[++index];
         else
         {
-            std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE]\n";
+            std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE] [--paths]\n";
             return 2;
         }
     }
@@ -873,7 +990,7 @@ int main(int argc, char **argv)
             if (!waves_file)
                 throw std::runtime_error("cannot write " + waves_path);
         }
-        Walker walker(shaders, markers, waves_file);
+        Walker walker(shaders, markers, waves_file, paths);
         walker.run(reader);
         if (waves_file && std::fclose(waves_file) != 0)
         {

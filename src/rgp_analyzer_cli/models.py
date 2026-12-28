@@ -94,3 +94,10 @@ class IdleOptions:
     helper: Path | None = None
     build_helper: bool = False
     isa_tool: str | None = None
+
+
+@dataclass(frozen=True)
+class PassesOptions:
+    helper: Path | None = None
+    build_helper: bool = False
+    isa_tool: str | None = None
