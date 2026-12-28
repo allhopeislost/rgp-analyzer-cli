@@ -1,8 +1,61 @@
-# rgp-analyzer-cli
+# rgp-analyzer-cli (graphics fork)
+
+Reads Radeon GPU Profiler `.rgp` captures of **whole rendered frames** on the command line, on Linux with the RADV
+driver. No GUI, plain text or `--json`, so scripts and AI agents can use it too.
+
+This is a fork of [taowen/rgp-analyzer-cli](https://github.com/taowen/rgp-analyzer-cli), which is aimed at compute
+shaders. All of that is still here. The fork adds commands for graphics frames:
+
+| Command | Answers |
+|---|---|
+| `hot` | Which instructions of which shader and pass cost the waves the most time, and what they wait for |
+| `passes` | Every pass and shader by share of the wave cycles, with early exits and estimated layers |
+| `idle` | Where the GPU has no or hardly any shader work, and which passes stand around it |
+| `trace-quality` | What data is really in the capture, before you trust any figure |
+
+## Quick start
+
+You need Python 3.10 or newer, `llvm-objdump` and a C++17 compiler. AMD's closed trace decoder is **not** needed for
+`hot`, `passes` and `idle`; only `decode-sqtt` and the commands built on it use it. It is not included here: see
+[docs/native-decoder-deps.md](docs/native-decoder-deps.md).
+
+```bash
+git clone https://github.com/allhopeislost/rgp-analyzer-cli
+cd rgp-analyzer-cli
+python3 -m venv .venv
+.venv/bin/pip install -e .
+
+.venv/bin/rgp-analyzer trace-quality capture.rgp
+.venv/bin/rgp-analyzer hot capture.rgp
+.venv/bin/rgp-analyzer passes capture.rgp
+.venv/bin/rgp-analyzer idle capture.rgp
+```
+
+Pass names come from debug labels (`vkCmdBeginDebugUtilsLabelEXT`). Without labels in your program the figures are
+there, but the passes have no useful name.
+
+## Know this first
+
+- **Taking a capture can hang the GPU.** It happened to us once, and the PC had to be switched off. Save your work
+  before you capture. Reading an existing file does not touch the GPU.
+- **A capture can hold private data** of the program you captured. Look before you share one.
+- **Tested on one card only:** an RX 7900 GRE (gfx1100) with Mesa RADV. `hot`, `passes` and `idle` refuse other chip
+  families on purpose.
+- **Wave cycles are not milliseconds.** The figures show where to look. Measure what a change is worth with the change
+  made.
+
+## Licence and changes
+
+GPL-2.0, like the original; see [LICENSE](LICENSE). Changed from the original since November 2026; every change is in
+the git history after commit `be7a9ba`. Code and formats of others: [THIRD_PARTY.md](THIRD_PARTY.md).
+
+The rest of this file is the full reference, for the original commands and the new ones.
+
+# Reference
 
 CLI for Linux/RADV `.rgp` captures, aimed at Vulkan compute shader tuning without opening RGP GUI.
 It reports capture structure, runtime signals, stitch confidence, and shader-resource facts. It does not try to prescribe optimizations.
-The old v1 code is archived under [`bak/rgp_analyzer_cli_v1`](/home/taowen/projects/rgp-analyzer-cli/bak/rgp_analyzer_cli_v1). The canonical package is `rgp_analyzer_cli`.
+The old v1 code is archived under [`bak/rgp_analyzer_cli_v1`](bak/rgp_analyzer_cli_v1). The canonical package is `rgp_analyzer_cli`.
 
 ## Current Release Scope
 
@@ -14,7 +67,7 @@ This repo is now centered on:
 - report-ready metric documentation
 - trace-quality reporting for RADV captures, including derived SPM counters and per-stage AMDGPU metadata
 
-Current public-path limits are explicit in tool output and in [docs/metrics.md](/home/taowen/projects/rgp-analyzer-cli/docs/metrics.md):
+Current public-path limits are explicit in tool output and in [docs/metrics.md](docs/metrics.md):
 
 - no active-lane / `exec_mask` data
 - no fine-grained not-issued-reason taxonomy
@@ -112,7 +165,7 @@ Heavy commands (`decode-sqtt`, `dispatch-isa-map`, `shader-triage`) now cache JS
 - `metrics-doc`
   Emits the current metric reference as either a report-friendly plain-text chapter or Markdown.
   Use this when you want a stable explanation section for a tuning report.
-  The same content is also checked into [docs/metrics.md](/home/taowen/projects/rgp-analyzer-cli/docs/metrics.md).
+  The same content is also checked into [docs/metrics.md](docs/metrics.md).
 
 - `hot`
   The dearest shaders and instructions of a gfx1100 RADV capture, with the name of the pass. See below.
@@ -178,8 +231,9 @@ The "ready" packets of the stream do not split a wait into waiting for data and 
 waits looked at had one, and 7 % of the slow `v_rcp` did. That is why `busy` is there instead.
 
 The packet layout follows AMD's `rocprof-trace-decoder` (MIT). The idea of walking along the disassembly is also used
-by `wavewait` (Apache-2.0). The walker here was written anew after a trial of our own, whose author had read `wavewait`.
-Its source was not at hand, so the two were **not compared line by line**: do that before this goes to anyone else.
+by [`wavewait`](https://github.com/amarbarosys/wavewait) (Apache-2.0). The walker here was written anew after a trial
+of our own, whose author had read `wavewait`. The two were compared on 28 December 2026 (`wavewait` at `7e446ff`): no
+code was taken over.
 
 ## Places without shader work: `idle`
 
@@ -429,7 +483,7 @@ That example now includes:
 - multi-command-buffer capture
 - barrier-heavy capture
 
-See [examples/minimal-vulkan-compute-rgp/README.md](/home/taowen/projects/rgp-analyzer-cli/examples/minimal-vulkan-compute-rgp/README.md).
+See [examples/minimal-vulkan-compute-rgp/README.md](examples/minimal-vulkan-compute-rgp/README.md).
 
 ## Practical workflow
 
