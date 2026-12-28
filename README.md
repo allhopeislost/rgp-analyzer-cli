@@ -230,6 +230,15 @@ What the figures are, and are not:
   Geometry waves do not tell theirs.
 - A line of the report that says "also fit another shader" cannot tell two variants of one shader apart; the one bound
   last gets the wave.
+- `loops` are branches that jump backwards. By head address there is one loop, ending at the last branch that jumps
+  back to it; a loop inside another is listed on its own. `rounds` are the hits of the loop's first instruction that
+  does work (`s_delay_alu` is skipped) divided by all waves of the shader, so it is the average over the waves. Only
+  loops with at least 1.5 rounds a wave are shown. `share` is the part of the shader's wave cycles inside the loop,
+  and `wait_share` the part of that in `s_wait`.
+- A forward `s_cbranch_execz` can skip a block when no thread is active. Its `guarded` lines give the rounds of the
+  skipped block, counted the same way, and its share of the shader's wave cycles. A skipped block is shown when it
+  holds at least 1 % of the shader's wave cycles and ran in fewer than 95 % of the loop's rounds; "some thread took
+  part" means the block ran in that many rounds of the loop, not that every thread did.
 
 Seen on two captures of 130 MB (December 2026): 100.00 % of 26.4 and 22.7 million packets fit, in 1.3 and 1.6 seconds.
 
@@ -266,20 +275,33 @@ What the figures are, and are not:
 
 - `no shader work` is time in the window with no wave running on any traced SIMD of any engine. All SIMDs of all
   active engines are followed for wave starts and ends; only instructions are limited to one SIMD per engine.
-- `at most 5 % of the slots` includes time with no waves and time with at most 5 % of the capacity running
-  (`--low` changes the percentage). Capacity is the active CUs times 2 SIMDs times the wave slots of a SIMD
-  (2560 on a full 80-CU gfx1100).
+- `at most N % of the slots` includes time with no waves and time with at most N % of the capacity running
+  (`--low` changes N, default 5). The header line names this total, and when `--low` is under 5 also the total up
+  to 5 %; in that case the totals hold `low5_us` and `low5_share` as well. Capacity is the active CUs times 2
+  SIMDs times the wave slots of a SIMD (2560 on a full 80-CU gfx1100).
 - `average waves` is the time-weighted number of running waves over the window.
 - `overlap` is at least the time with waves of two or more different certain passes at once, because waves with an
   uncertain pass name are not counted. It is not summed over passes.
 - A place is a contiguous stretch at most `--low` percent full. Its `pass before` and `pass after` are the majority
   of the waves running just before it and at the first moment above the threshold after it.
-- `events` are the front-end event packets (`0x61`, `0xe1`) in the part of the place without waves. They are
-  repeated in the stream of each engine, so the rate is divided by the number of engines and shown per engine.
-  Over 1 event per us per engine is reported as fixed-function work seen; up to that (none or almost none) as
-  nothing seen. The longest silence is the longest gap between events or boundaries inside that part.
+- `events` are the hardware front-end event packets (`0x61`) in the part of the place without waves. The
+  capture's own marker events (`0xe1`) and its trace start, stop and finish events (types 51, 52 and 55) are not
+  counted. They are repeated in the stream of each engine, so the rate is divided by the number of engines and
+  shown per engine. Over 1 event per us per engine is reported as fixed-function work seen; up to that (none or
+  almost none) as nothing seen. The longest silence is the longest gap between events or boundaries inside that
+  part.
 - Barriers are reported by their marker bit names. RADV sometimes records the real wait later, so an end marker with
   no flags is shown as "barrier recorded, wait type not known".
+- `longest wave` is the wave with the largest overlap with the place: its pass, its stage (`pixel`, `geometry` or
+  `compute`), how much of the place it covers and its duration in the window. The pass is `uncertain` when pass
+  names are not trusted or the wave has no certain pass; without an overlapping wave it is `none`.
+- `waits` are the event-register wait lines written from 1 us before the place until its end, taken from the same
+  stream as the barriers. Per type they give the number of lines and the longest gap in the front end over the
+  next four front-end writes after such a line. The types shown are compute (CS_PARTIAL_FLUSH), vertex
+  (VS_PARTIAL_FLUSH), pixel (PS_PARTIAL_FLUSH), colour+depth flush (CACHE_FLUSH_AND_INV_TS_EVENT), end of pipe
+  (BOTTOM_OF_PIPE_TS), depth (FLUSH_AND_INV_DB_DATA_TS) and colour (FLUSH_AND_INV_CB_DATA_TS). A wait line shows
+  what the front end had to wait for, not that it is the cause of the idle stretch; when none was written the
+  report says the capture does not show the cause.
 - The pair listing adds up the places of each pass-before and pass-after pair: its number of places, total duration
   and the part without shader work, sorted by total duration.
 - SPM counters per pass are only joined to samples where the pass has at least 90 % of the wave time in the sample
@@ -287,7 +309,8 @@ What the figures are, and are not:
   sum of hits over sum of requests, busy and stalled are sums over Gpu Busy Cycles, and VRAM bytes are divided by
   the sample length. Under 5 samples the entry says too few. Samples wholly inside the window whose interval is
   entirely without waves must have zero L0 requests in at least 95 % of cases, with at least 3 such samples, or the
-  command refuses.
+  command refuses. Busy is high in almost every pass and tells them apart poorly; no label or conclusion follows
+  from it.
 
 The capture makes a submit longer than an ordinary frame and stretches moments without shader work; these figures
 are no baseline and predict no gain. Measure with the change made.
@@ -396,6 +419,8 @@ What the figures are, and are not:
 - `draws_small` counts sized draws with at most 300 indices (300 counts, 301 does not).
 - `fill` is the time-weighted average waves of the pass over its own time divided by capacity. Waves of other
   passes running at the same time do not count.
+- `max_fill` (shown as `of at most`) is the highest fill the registers allow per SIMD, from the followed waves;
+  other limits are not counted. Two thirds of it separates `too little work` from the rest in `summary`.
 - The stream holds no time per draw, so the report has no time or cost per draw and no frame share.
 - Dispatches are counted, not sized: their thread groups are not part of this report.
 
@@ -408,8 +433,9 @@ rgp-analyzer memory capture.rgp --json    # for a script
 
 For RADV captures of gfx1100 with instruction timing and SPM counters. It runs `idle` and puts the pass time,
 average waves and SPM counters per pass in one table. The columns are: pass name, own time in us, fill percent
-(average waves over the slot capacity), samples, coverage percent of the pass time, L0/L1/L2 cache hit rates,
-memory unit busy and stalled, estimated local video memory in GB/s, and the estimated MB moved over the pass time.
+(average waves over the slot capacity), max percent, samples, coverage percent of the pass time, L0/L1/L2 cache
+hit rates, memory unit busy and stalled, estimated local video memory in GB/s, and the estimated MB moved over the
+pass time.
 `-` means not known. A pass with under 5 samples still shows its sample count and coverage, says `too few samples`
 and has `-` in every counter column.
 
@@ -417,6 +443,9 @@ What the figures are, and are not:
 
 - Cache hit rates are sums of hits over sums of requests; busy and stalled are sums over Gpu Busy Cycles. They are
   not averages of percentages.
+- Stalled is the worst texture unit, not an average: a low value rules memory out, a high value proves nothing.
+- Busy is high in almost every pass and tells them apart poorly; no label follows from it.
+- max% is the highest fill the registers allow per SIMD, from the followed waves; other limits are not counted.
 - GB/s is local video memory bytes per second over the sample length. MB is that rate times the pass own time and
   is an estimate. Samples cover only part of each pass and passes overlap, so the MB column is not frame traffic.
 - The capture makes the submit longer than an ordinary frame; these figures are no baseline.
@@ -433,13 +462,19 @@ rgp-analyzer summary capture.rgp --json       # for a script
 ```
 
 For the same captures as `idle` and `memory`. It shows the `--top` (default 6) passes with the largest own time:
-own time in us, fill percent, memory stalled percent, a probable limit, the number of draws and the median number
-of indices per draw when `draws` can answer. The probable limit is always an estimate and is chosen in this order:
+own time in us, fill percent, max percent, memory stalled percent, a probable limit, the number of draws and the
+median number of indices per draw when `draws` can answer. The probable limit is always an estimate and is chosen
+in this order:
 
-- `memory` when memory stalled is known and at least 25 %;
-- `too little work` when fill is known and below 50 %;
+- `too little work` when fill and max fill are known and fill is below two thirds of the maximum;
+- `registers` when max fill is known and below 99 %;
+- `memory possible` when memory stalled is known and at least 25 %;
 - `compute` when memory stalled is known;
 - `unknown` otherwise.
+
+Stalled is the worst texture unit, not an average: a low value rules memory out, a high value proves nothing.
+Busy is high in almost every pass and tells them apart poorly; no label follows from it. max% is the register limit
+per SIMD from the followed waves; other limits are not counted.
 
 Own time overlaps between passes and does not predict what a change is worth. Waiting on textures can look like
 `compute`; `hot` shows what the instructions wait on.
