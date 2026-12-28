@@ -11,9 +11,10 @@ marker would not do: several code objects of a capture can carry the same one.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from typing import Any
 
-from .marker_scan import EVENT_TYPE_NAMES
+from .marker_scan import EVENT_TYPE_NAMES, _decode_barrier_end, _decode_barrier_start
 
 EVENT = 0
 CB_START = 1
@@ -46,6 +47,26 @@ _DISPATCHES = frozenset({6, 7})
 GRAPHICS = "graphics"
 COMPUTE = "compute"
 _COMPUTE_STAGE = 2
+
+_BARRIER_END_FLAGS = (
+    "wait_on_eop_ts",
+    "vs_partial_flush",
+    "ps_partial_flush",
+    "cs_partial_flush",
+    "pfp_sync_me",
+    "sync_cp_dma",
+    "inval_tcp",
+    "inval_sqI",
+    "inval_sqK",
+    "flush_tcc",
+    "inval_tcc",
+    "flush_cb",
+    "inval_cb",
+    "flush_db",
+    "inval_db",
+    "inval_gl1",
+    "wait_on_ts",
+)
 
 
 def _marker_words(first: int, second: int | None) -> int | None:
@@ -88,24 +109,30 @@ def _label(words: list[int]) -> str:
     return "".join(character for character in text if character.isprintable())
 
 
-def passes_by_program(writes: Iterable[tuple[str, int, int]]) -> dict[int, Counter[str]]:
-    """For each shader, by entry address: the labels it was drawn or dispatched under, with the number of times.
+def _unpack_write(item: tuple[Any, ...]) -> tuple[str, int, int, float | int]:
+    if len(item) == 4:
+        source, number, value, time = item
+        return source, number, value, time
+    source, number, value = item
+    return source, number, value, 0
 
-    ``writes`` holds, in the order of the stream, ``("marker", register 2 or 3, value)`` and
-    ``("program", stage, entry address)``, with the stage as in ``native/sqtt_hot``: 2 is compute.
-    Address 0 is a shader the capture does not hold; its draws name nobody.
 
-    Labels inside each other are joined with `` / ``; work outside any label counts under an empty name. Shaders of
-    the driver itself, which copy or clear for the application, get the command behind the label.
+def marker_events(writes: Iterable[tuple[Any, ...]]) -> Iterator[tuple[Any, ...]]:
+    """The walk along the markers, shared by ``passes_by_program`` and the idle timeline.
+
+    Yields ``("draw", time, name, event, programs, driver_command)`` for every draw, dispatch or driver command
+    with the programs bound at that time, and ``("barrier_start", time, reason, internal)`` or
+    ``("barrier_end", time, flags, layout_transitions)`` for barriers. A write with a fourth field carries its
+    stream time; older three-field writes have time 0.
     """
-    passes: dict[int, Counter[str]] = {}
     labels: list[str] = []
     programs: dict[str, dict[int, int]] = {GRAPHICS: {}, COMPUTE: {}}
     bound_by_application = False
     of_the_driver: str | None = None  # where the driver put a shader of its own
     reader = MarkerReader()
 
-    for source, number, value in writes:
+    for item in writes:
+        source, number, value, time = _unpack_write(item)
         if source == "program":
             point = COMPUTE if number == _COMPUTE_STAGE else GRAPHICS
             programs[point][number] = value
@@ -125,10 +152,18 @@ def passes_by_program(writes: Iterable[tuple[str, int, int]]) -> dict[int, Count
         elif identifier == BIND_PIPELINE:
             bound_by_application = True
             of_the_driver = None
+        elif identifier == BARRIER_START:
+            decoded = _decode_barrier_start({"dwords": words})
+            yield ("barrier_start", time, decoded["driver_reason"], decoded["internal"])
+        elif identifier == BARRIER_END:
+            decoded = _decode_barrier_end({"dwords": words})
+            flags = tuple(name for name in _BARRIER_END_FLAGS if decoded.get(name))
+            yield ("barrier_end", time, flags, decoded["num_layout_transitions"])
         elif identifier == EVENT:
             event = words[0] >> 7 & 0xFFFFFF
             name = " / ".join(labels)
             point = GRAPHICS if event in _DRAWS else COMPUTE if event in _DISPATCHES else None
+            command: str | None = None
             if point is None:
                 point = of_the_driver
                 command = EVENT_TYPE_NAMES.get(event, f"event {event}").removeprefix("Event").removeprefix("Cmd")
@@ -136,6 +171,30 @@ def passes_by_program(writes: Iterable[tuple[str, int, int]]) -> dict[int, Count
             else:
                 of_the_driver = None
             bound_by_application = False
-            for program in filter(None, programs[point].values() if point else ()):
-                passes.setdefault(program, Counter())[name] += 1
+            chosen = tuple(program for program in (programs[point].values() if point else ()) if program)
+            yield ("draw", time, name, event, chosen, command)
+
+
+def passes_along(writes: Iterable[tuple[Any, ...]]) -> Iterator[tuple[Any, float, str, int, tuple[int, ...], str | None]]:
+    """Draws and dispatches along the markers as ``(time, name, event, programs, driver_command)``."""
+    for record in marker_events(writes):
+        if record[0] == "draw":
+            yield record[1], record[2], record[3], record[4], record[5]
+
+
+def passes_by_program(writes: Iterable[tuple[Any, ...]]) -> dict[int, Counter[str]]:
+    """For each shader, by entry address: the labels it was drawn or dispatched under, with the number of times.
+
+    ``writes`` holds, in the order of the stream, ``("marker", register 2 or 3, value)`` and
+    ``("program", stage, entry address)``, with the stage as in ``native/sqtt_hot``: 2 is compute.
+    A fourth field on a write is its stream time, as the walker's ``--waves`` output has.
+    Address 0 is a shader the capture does not hold; its draws name nobody.
+
+    Labels inside each other are joined with `` / ``; work outside any label counts under an empty name. Shaders of
+    the driver itself, which copy or clear for the application, get the command behind the label.
+    """
+    passes: dict[int, Counter[str]] = {}
+    for _, name, _, programs, _ in passes_along(writes):
+        for program in programs:
+            passes.setdefault(program, Counter())[name] += 1
     return passes

@@ -126,7 +126,7 @@ public:
             raw = layout.length < kWordBits ? bits(word, 0, layout.length) : word;
             packet = layout.packet;
             if (packet == Packet::Timestamp && bits(raw, kTimestampIsClock, kTimestampIsClock + 1))
-                continue;
+                return true; // a clock point: passed on without moving time
             if (layout.time_end)
                 time += static_cast<int64_t>(bits(raw, layout.time_begin, layout.time_end));
             if (packet == Packet::ShortTime)
@@ -287,10 +287,16 @@ struct Wave
     bool running = false;
     int64_t start = 0;
     int stage = kNone;
+    unsigned raw_type = 0;
+    unsigned simd_id = 0;
     unsigned threads = 0;
     std::vector<Step> steps;
     std::vector<int> candidates;
 };
+
+// One fixed 32-byte record per wave when --waves is given: start and end stream time (end -1: never ended),
+// program address (0: not followed or not placed), then simd | type << 16 | threads << 24.
+constexpr size_t kWaveRecordWords = 4;
 
 // Codes of an instruction packet.
 constexpr uint8_t kCodeScalar = 0x00;
@@ -402,13 +408,15 @@ struct TracedSimd
 };
 
 constexpr int kSlots = 32;
+constexpr int kSimdCount = 64; // 2 arrays x 8 groups x 4 SIMDs, the most the header fields can name
 constexpr int kMaskSlots = 16;
 constexpr size_t kRecentPrograms = 6; // of one stage: the waves lag behind the registers
 
 class Walker
 {
 public:
-    Walker(const Shaders &shaders, bool print_markers) : shaders_(shaders), print_markers_(print_markers)
+    Walker(const Shaders &shaders, bool print_markers, std::FILE *waves_file)
+        : shaders_(shaders), print_markers_(print_markers), waves_file_(waves_file)
     {
     }
 
@@ -426,17 +434,41 @@ public:
                 simd_ = {static_cast<unsigned>(bits(raw, 19, 20)), static_cast<unsigned>(bits(raw, 15, 18)),
                          static_cast<unsigned>(bits(raw, 13, 15))};
                 break;
+            case Packet::Timestamp:
+                if (waves_file_)
+                    std::printf("C\t%lld\t%llu\n", static_cast<long long>(reader.time), count(bits(raw, 12, 48)));
+                break;
             case Packet::Register:
+                now_ = reader.time;
                 set_register(static_cast<uint32_t>(bits(raw, 16, 32)), static_cast<uint32_t>(raw >> 32));
                 break;
             case Packet::WaveStart:
-                if (is_traced(bits(raw, 7, 8), bits(raw, 8, 10), bits(raw, 10, 13)))
-                    start(bits(raw, 13, 18), raw, reader.time);
+            {
+                const uint64_t array = bits(raw, 7, 8), simd = bits(raw, 8, 10), group = bits(raw, 10, 13);
+                const uint64_t slot = bits(raw, 13, 18);
+                if (is_traced(array, simd, group))
+                    start(slot, raw, reader.time);
+                else if (waves_file_)
+                    start_other(simd_id(array, group, simd), slot, raw, reader.time);
                 break;
+            }
             case Packet::WaveEnd:
-                if (is_traced(bits(raw, 8, 9), bits(raw, 9, 11), bits(raw, 11, 14)))
-                    finish(waves_[bits(raw, 15, 20)], reader.time, true);
+            {
+                const uint64_t array = bits(raw, 8, 9), simd = bits(raw, 9, 11), group = bits(raw, 11, 14);
+                const uint64_t slot = bits(raw, 15, 20);
+                const unsigned id = simd_id(array, group, simd);
+                if (is_traced(array, simd, group))
+                {
+                    if (waves_file_ && !waves_[slot].running)
+                        orphan_end(id, slot, reader.time);
+                    finish(waves_[slot], reader.time, true);
+                }
+                else if (waves_file_)
+                {
+                    end_other(id, slot, reader.time);
+                }
                 break;
+            }
             case Packet::Instruction:
             {
                 const auto code = static_cast<uint8_t>(bits(raw, 13, 20));
@@ -455,12 +487,29 @@ public:
                     if (bits(raw, 8 + slot, 9 + slot))
                         add(slot, Packet::ImmediateMask, 0, reader.time);
                 break;
+            case Packet::Other:
+                if (waves_file_ && ((raw & 0xff) == 0x61 || (raw & 0xff) == 0xe1))
+                    std::printf("V\t%lld\t%02llx\n", static_cast<long long>(reader.time), count(raw & 0xff));
+                break;
             default:
                 break;
             }
         }
         for (Wave &wave : waves_)
             finish(wave, reader.time, false);
+        if (waves_file_)
+        {
+            for (size_t index = 0; index < other_waves_.size(); ++index)
+            {
+                OtherWave &wave = other_waves_[index];
+                if (wave.running)
+                {
+                    write_wave(wave.start, -1, 0, static_cast<unsigned>(index / kSlots), wave.raw_type,
+                               wave.threads);
+                    wave.running = false;
+                }
+            }
+        }
         length_ = reader.time;
     }
 
@@ -501,14 +550,70 @@ private:
         int instruction = kNone;
     };
 
+    struct OtherWave
+    {
+        bool running = false;
+        int64_t start = 0;
+        unsigned raw_type = 0;
+        unsigned threads = 0;
+    };
+
     static unsigned long long count(uint64_t value)
     {
         return value;
     }
 
+    static unsigned simd_id(uint64_t array, uint64_t group, uint64_t simd)
+    {
+        return static_cast<unsigned>((array << 5) | (group << 2) | simd);
+    }
+
     bool is_traced(uint64_t array, uint64_t simd, uint64_t group) const
     {
         return array == simd_.array && simd == simd_.simd && group == simd_.group;
+    }
+
+    void write_wave(int64_t start, int64_t end, uint64_t program, unsigned simd, unsigned type, unsigned threads)
+    {
+        if (!waves_file_)
+            return;
+        const uint64_t record[kWaveRecordWords] = {
+            static_cast<uint64_t>(start),
+            static_cast<uint64_t>(end),
+            program,
+            (static_cast<uint64_t>(simd) & 0xffffu) | ((static_cast<uint64_t>(type) & 0xffu) << 16) |
+                ((static_cast<uint64_t>(threads) & 0xffu) << 24),
+        };
+        if (std::fwrite(record, sizeof record, 1, waves_file_) != 1)
+            throw std::runtime_error("cannot write the waves file");
+    }
+
+    void orphan_end(unsigned simd, uint64_t slot, int64_t time)
+    {
+        std::printf("E\t%u\t%llu\t%lld\n", simd, count(slot), static_cast<long long>(time));
+    }
+
+    void start_other(unsigned simd, uint64_t slot, uint64_t raw, int64_t time)
+    {
+        OtherWave &wave = other_waves_[simd * kSlots + slot];
+        if (wave.running)
+            write_wave(wave.start, -1, 0, simd, wave.raw_type, wave.threads);
+        wave.running = true;
+        wave.start = time;
+        wave.raw_type = static_cast<unsigned>(bits(raw, 18, 21));
+        wave.threads = static_cast<unsigned>(bits(raw, 25, 32));
+    }
+
+    void end_other(unsigned simd, uint64_t slot, int64_t time)
+    {
+        OtherWave &wave = other_waves_[simd * kSlots + slot];
+        if (!wave.running)
+        {
+            orphan_end(simd, slot, time);
+            return;
+        }
+        write_wave(wave.start, time, 0, simd, wave.raw_type, wave.threads);
+        wave.running = false;
     }
 
     void set_register(uint32_t reg, uint32_t value)
@@ -517,7 +622,12 @@ private:
         constexpr uint32_t kUserData2 = 0xc342, kUserData3 = 0xc343;
         constexpr unsigned kProgramShift = 8; // the registers hold the address without its lowest bits
         if (print_markers_ && (reg == kUserData2 || reg == kUserData3))
-            std::printf("M\tmarker\t%u\t%x\n", reg == kUserData2 ? 2u : 3u, value);
+        {
+            std::printf("M\tmarker\t%u\t%x", reg == kUserData2 ? 2u : 3u, value);
+            if (waves_file_)
+                std::printf("\t%lld", static_cast<long long>(now_));
+            std::printf("\n");
+        }
         const int stage = reg == kPixelProgram      ? kPixel
                           : reg == kGeometryProgram ? kGeometry
                           : reg == kComputeProgram  ? kCompute
@@ -530,8 +640,13 @@ private:
         if (program && program->stage != stage)
             program = nullptr;
         if (print_markers_)
-            std::printf("M\tprogram\t%d\t%llx\n", stage,
+        {
+            std::printf("M\tprogram\t%d\t%llx", stage,
                         count(program ? shaders_.instructions[program->first].address : 0));
+            if (waves_file_)
+                std::printf("\t%lld", static_cast<long long>(now_));
+            std::printf("\n");
+        }
         if (!program)
             return;
         auto &recent = recent_[stage];
@@ -548,6 +663,8 @@ private:
         const uint64_t type = bits(raw, 18, 21);
         wave.running = true;
         wave.start = time;
+        wave.raw_type = static_cast<unsigned>(type);
+        wave.simd_id = simd_id(simd_.array, simd_.group, simd_.simd);
         wave.stage = type == 2 ? kGeometry : type == 6 ? kCompute : type == 0 || type == 7 ? kPixel : kNone;
         wave.threads = static_cast<unsigned>(bits(raw, 25, 32));
         wave.steps.clear();
@@ -620,10 +737,13 @@ private:
         }
         if (program == kNone || wave.steps.empty())
         {
+            write_wave(wave.start, ended ? time : -1, 0, wave.simd_id, wave.raw_type, wave.threads);
             unplaced_cycles_ += time - wave.start;
             return;
         }
         ++waves_placed_;
+        write_wave(wave.start, ended ? time : -1, ended ? shaders_.instructions[program].address : 0, wave.simd_id,
+                   wave.raw_type, wave.threads);
         placed_packets_ += wave.steps.size();
         ProgramCost &cost = programs_[program];
         ++cost.waves;
@@ -687,8 +807,11 @@ private:
 
     const Shaders &shaders_;
     bool print_markers_;
+    std::FILE *waves_file_;
     TracedSimd simd_;
+    int64_t now_ = 0;
     std::array<Wave, kSlots> waves_;
+    std::array<OtherWave, kSimdCount * kSlots> other_waves_{};
     std::array<std::deque<int>, kStages> recent_;
     std::vector<int> path_, other_path_;
     std::map<int, ProgramCost> programs_;
@@ -719,22 +842,51 @@ std::vector<uint8_t> read_part(const char *path, uint64_t offset, uint64_t size)
 int main(int argc, char **argv)
 {
     constexpr int kArguments = 5;
-    const bool markers = argc == kArguments + 1 && std::string(argv[kArguments]) == "--markers";
-    if (argc != kArguments && !markers)
+    if (argc < kArguments)
     {
-        std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers]\n";
+        std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE]\n";
         return 2;
     }
+    bool markers = false;
+    std::string waves_path;
+    for (int index = kArguments; index < argc; ++index)
+    {
+        const std::string option = argv[index];
+        if (option == "--markers")
+            markers = true;
+        else if (option == "--waves" && index + 1 < argc)
+            waves_path = argv[++index];
+        else
+        {
+            std::cerr << "usage: sqtt-hot TABLE FILE OFFSET SIZE [--markers] [--waves FILE]\n";
+            return 2;
+        }
+    }
+    std::FILE *waves_file = nullptr;
     try
     {
         const Shaders shaders = read_table(argv[1]);
         Reader reader(read_part(argv[2], std::stoull(argv[3]), std::stoull(argv[4])));
-        Walker walker(shaders, markers);
+        if (!waves_path.empty())
+        {
+            waves_file = std::fopen(waves_path.c_str(), "wb");
+            if (!waves_file)
+                throw std::runtime_error("cannot write " + waves_path);
+        }
+        Walker walker(shaders, markers, waves_file);
         walker.run(reader);
+        if (waves_file && std::fclose(waves_file) != 0)
+        {
+            waves_file = nullptr;
+            throw std::runtime_error("cannot finish " + waves_path);
+        }
+        waves_file = nullptr;
         walker.print_results();
     }
     catch (const std::exception &error)
     {
+        if (waves_file)
+            std::fclose(waves_file);
         std::cerr << "sqtt-hot: " << error.what() << '\n';
         return 1;
     }

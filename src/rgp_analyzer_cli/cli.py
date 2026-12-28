@@ -7,12 +7,21 @@ from pathlib import Path
 
 from .compare import compare_v1_v2
 from .hot import STAGES, HotError, hot_payload, render_hot
+from .idle import IdleError, idle_payload, render_idle
 from .metrics_reference import (
     metrics_reference_payload,
     render_metrics_reference_markdown,
     render_metrics_reference_report_section,
 )
-from .models import CompareOptions, DecodeOptions, DispatchIsaOptions, HotOptions, ShaderFocusOptions, TriageOptions
+from .models import (
+    CompareOptions,
+    DecodeOptions,
+    DispatchIsaOptions,
+    HotOptions,
+    IdleOptions,
+    ShaderFocusOptions,
+    TriageOptions,
+)
 from .render import (
     render_compare_region_focus_payload,
     render_code_object_isa_payload,
@@ -92,6 +101,17 @@ def _build_parser() -> argparse.ArgumentParser:
     hot_parser.add_argument("--helper", type=Path, default=None, help="another build of native/sqtt_hot")
     hot_parser.add_argument("--build-helper", action="store_true", help="build native/sqtt_hot again first")
     hot_parser.add_argument("--isa-tool", default=None, help="another llvm-objdump")
+
+    idle_parser = subparsers.add_parser(
+        "idle",
+        help="where a gfx1100 RADV capture has no shader work, and what runs then (no baseline; capture overhead)",
+    )
+    add_capture(idle_parser)
+    idle_parser.add_argument("--low", type=_not_negative, default=5, help="low fill, percent of slots (default 5)")
+    idle_parser.add_argument("--top", type=_positive, default=10, help="how many longest places (default 10)")
+    idle_parser.add_argument("--helper", type=Path, default=None, help="another build of native/sqtt_hot")
+    idle_parser.add_argument("--build-helper", action="store_true", help="build native/sqtt_hot again first")
+    idle_parser.add_argument("--isa-tool", default=None, help="another llvm-objdump")
 
     trace_quality_parser = subparsers.add_parser("trace-quality")
     add_capture(trace_quality_parser)
@@ -394,6 +414,26 @@ def main() -> int:
         if args.as_json:
             return _json_output(payload)
         print(render_hot(payload, branches=args.shader is not None))
+        return 0
+
+    if args.command == "idle":
+        try:
+            payload = idle_payload(
+                session,
+                IdleOptions(
+                    low=args.low,
+                    top=args.top,
+                    helper=args.helper,
+                    build_helper=args.build_helper,
+                    isa_tool=args.isa_tool,
+                ),
+            )
+        except IdleError as error:
+            print(f"rgp-analyzer idle: {error}", file=sys.stderr)
+            return 1
+        if args.as_json:
+            return _json_output(payload)
+        print(render_idle(payload))
         return 0
 
     if args.command == "trace-quality":

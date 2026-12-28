@@ -20,7 +20,7 @@ Current public-path limits are explicit in tool output and in [docs/metrics.md](
 - no fine-grained not-issued-reason taxonomy
 - no stride / cacheline-efficiency metrics
 - `hot` ties instructions to shaders for gfx1100 RADV captures; the other commands do not: PAL code objects now load, but this decoder has no RADV code-object marker packets or graphics PGM-register tracking, so graphics instruction PCs stay unattributed (compute dispatch entry PCs are visible)
-- no per-draw or per-shader attribution of SPM samples
+- no per-draw or per-shader attribution of SPM samples (`idle` joins a sample to one pass only under strict share and fill conditions)
 
 ## What I need from this tool
 
@@ -116,6 +116,10 @@ Heavy commands (`decode-sqtt`, `dispatch-isa-map`, `shader-triage`) now cache JS
 
 - `hot`
   The dearest shaders and instructions of a gfx1100 RADV capture, with the name of the pass. See below.
+- `idle`
+  Places with no shader work (or at most `--low` percent of the slots filled) in a gfx1100 RADV capture, with the
+  passes before and after, the last draw label, barriers and front-end events there, and SPM counters per pass when
+  the capture has `DERIVED_SPM_DB`. See below.
 - `trace-quality`
   The capture-level evidence report. It lists chunk IDs/versions/sizes, ASIC identity and the active SE/CU mask,
   submit classification (main frame vs startup/upload), SQTT stream coverage, optional native decode quality,
@@ -173,6 +177,54 @@ waits looked at had one, and 7 % of the slow `v_rcp` did. That is why `busy` is 
 The packet layout follows AMD's `rocprof-trace-decoder` (MIT). The idea of walking along the disassembly is also used
 by `wavewait` (Apache-2.0). The walker here was written anew after a trial of our own, whose author had read `wavewait`.
 Its source was not at hand, so the two were **not compared line by line**: do that before this goes to anyone else.
+
+## Places without shader work: `idle`
+
+```bash
+rgp-analyzer idle capture.rgp                    # longest 10 places with at most 5 % of the slots filled
+rgp-analyzer idle capture.rgp --low 2 --top 20   # a stricter fill threshold, more places
+rgp-analyzer idle capture.rgp --json             # for a script
+```
+
+For RADV captures of gfx1100 with instruction timing. The window is the longest `CMDBUF_SUBMIT`. Every wave of every
+traced shader engine is put on one timeline through the clock points in its stream; the 36-bit clock wraps are
+unwrapped and its upper bits come from the submit timestamp. The report is about **no shader work**, not about an
+idle GPU: raster setup, depth work, a copy or a clear can still run.
+
+A wave that was followed gets the label of the last draw or dispatch with its shader on or before its start. A wave
+on an untraced SIMD gets the pass of its previous and next followed wave of the same kind on the same engine when
+those agree; otherwise it is uncertain. Pass names are marked uncertain and the overlap figure is withheld when under
+99 % of the leave-one-out checks agree or more than 5 % of wave time has no certain pass.
+
+What the figures are, and are not:
+
+- `no shader work` is time in the window with no wave running on any traced SIMD of any engine.
+- `at most 5 % of the slots` includes time with no waves and time with at most 5 % of the capacity running
+  (`--low` changes the percentage). Capacity is the active CUs times 2 SIMDs times the wave slots of a SIMD
+  (2560 on a full 80-CU gfx1100).
+- `average waves` is the time-weighted number of running waves over the window.
+- `overlap` is time with waves of two or more different certain passes at once. It is not summed over passes.
+- A place is a contiguous stretch at most `--low` percent full. Its `pass before` and `pass after` are the majority
+  of the waves running just before it and at the first moment above the threshold after it.
+- `events` are the front-end event packets (`0x61`, `0xe1`) in the part of the place without waves. Over 1 event per
+  us is reported as fixed-function work seen; up to that (none or almost none) as nothing seen. The longest silence
+  is the longest gap between events or boundaries inside that part.
+- Barriers are reported by their marker bit names. RADV sometimes records the real wait later, so an end marker with
+  no flags is shown as "barrier recorded, wait type not known".
+- SPM counters per pass are only joined to samples where the pass has at least 90 % of the wave time in the sample
+  and both neighbours, the fill is at least 5 %, and the sample is no longer than 1.5 times the median. Hit rates are
+  sum of hits over sum of requests, busy and stalled are sums over Gpu Busy Cycles, and VRAM bytes are divided by
+  the sample length. Under 5 samples the entry says too few. Samples wholly inside the window whose interval is
+  entirely without waves must have zero L0 requests in at least 95 % of cases, with at least 3 such samples, or the
+  command refuses.
+
+The capture makes a submit longer than an ordinary frame and stretches moments without shader work; these figures
+are no baseline and predict no gain. Measure with the change made.
+
+Refused (exit code 1): another chip; no submit timestamp; a stream that does not cover the window with its first and
+last clock point; fewer traced active shader engines than `cu_mask` has; an engine with waves on fewer SIMDs than
+active CUs times 2; over 0.1 % waves without end or ends without start; a peak above capacity; a non-monotonic
+clock; or a failed zero-wave L0 control. Meaning of each figure: this section.
 
 ## Trace quality and SPM
 
@@ -306,7 +358,7 @@ Current behavior:
 - exact RGP-GUI-equivalent runtime-PC stitching for Mesa captures outside `hot` (gfx1100)
 - full barrier / occupancy / stall-reason interpretation
 - full SQTT packet semantics
-- per-draw or per-shader attribution of SPM samples
+- per-draw or per-shader attribution of SPM samples (only per pass, and only for samples dominated by that pass)
 - total-GPU instruction counts from SQTT; RADV traces a WGP/SIMD subset per SE
 - per-marker GPU timestamps for barrier-to-SPM alignment
 - replacing RGA for deep static resource analysis

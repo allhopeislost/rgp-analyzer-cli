@@ -85,3 +85,12 @@ class HotOptions:
     helper: Path | None = None
     build_helper: bool = False
     isa_tool: str | None = None
+
+
+@dataclass(frozen=True)
+class IdleOptions:
+    low: int = 5
+    top: int = 10
+    helper: Path | None = None
+    build_helper: bool = False
+    isa_tool: str | None = None
