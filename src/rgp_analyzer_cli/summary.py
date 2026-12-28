@@ -165,7 +165,7 @@ def run(args: argparse.Namespace) -> int:
                 isa_tool=args.isa_tool,
             ),
         )
-    except (IdleError, memory_table.MemoryError) as error:
+    except (IdleError, memory_table.MemoryTableError) as error:
         print(f"rgp-analyzer summary: {error}", file=sys.stderr)
         return 1
     if args.as_json:

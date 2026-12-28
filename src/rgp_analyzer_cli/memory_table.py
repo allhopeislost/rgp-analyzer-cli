@@ -18,7 +18,7 @@ from .idle import IdleError, _display_pass, idle_payload
 from .models import CaptureSession, IdleOptions
 from .services import load_capture
 
-__all__ = ["MemoryError", "MemoryOptions", "memory_payload", "memory_from_idle", "render_memory"]
+__all__ = ["MemoryTableError", "MemoryOptions", "memory_payload", "memory_from_idle", "render_memory"]
 
 _L0_HIT, _L1_HIT, _L2_HIT = (
     name for name in pass_counters._CACHE_COUNTERS if name[:1] == "L" and name[1:2].isdigit()
@@ -34,7 +34,7 @@ _MEMORY_NOTES = (
 )
 
 
-class MemoryError(RuntimeError):
+class MemoryTableError(RuntimeError):
     """The capture cannot be answered from; the text says why."""
 
 
@@ -94,14 +94,14 @@ def _counter_figures(
 def memory_from_idle(idle_data: dict[str, Any], *, allow_missing_counters: bool = False) -> dict[str, Any]:
     """The memory table from an ``idle_payload`` result."""
     if not idle_data["passes_trusted"]:
-        raise MemoryError("pass names are uncertain; memory figures per pass are not shown")
+        raise MemoryTableError("pass names are uncertain; memory figures per pass are not shown")
     counters = idle_data["counters"]
     available = bool(counters.get("available"))
     notes = list(_MEMORY_NOTES)
     if not available:
         reason = counters.get("note") or "SPM counters are unavailable."
         if not allow_missing_counters:
-            raise MemoryError(reason)
+            raise MemoryTableError(reason)
         notes.append(reason)
     capacity = idle_data["capacity"]
     counter_passes = (counters.get("passes") or {}) if available else {}
@@ -186,7 +186,7 @@ def run(args: argparse.Namespace) -> int:
             session,
             MemoryOptions(helper=args.helper, build_helper=args.build_helper, isa_tool=args.isa_tool),
         )
-    except (IdleError, MemoryError) as error:
+    except (IdleError, MemoryTableError) as error:
         print(f"rgp-analyzer memory: {error}", file=sys.stderr)
         return 1
     if args.as_json:

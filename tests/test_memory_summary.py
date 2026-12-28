@@ -148,7 +148,7 @@ class MemoryFromIdleTests(unittest.TestCase):
             [pass_row("alpha", 80.0, 600.0)],
             {"available": False, "note": "No SPM counters in this capture."},
         )
-        with self.assertRaisesRegex(memory_table.MemoryError, "No SPM counters"):
+        with self.assertRaisesRegex(memory_table.MemoryTableError, "No SPM counters"):
             memory_table.memory_from_idle(idle_data)
         payload = memory_table.memory_from_idle(idle_data, allow_missing_counters=True)
         row = payload["passes"][0]
@@ -170,7 +170,7 @@ class MemoryFromIdleTests(unittest.TestCase):
 
     def test_untrusted_pass_names_are_refused(self) -> None:
         idle_data = make_idle([pass_row("uncertain", 500.0, 0.0)], trusted=False)
-        with self.assertRaisesRegex(memory_table.MemoryError, "uncertain"):
+        with self.assertRaisesRegex(memory_table.MemoryTableError, "uncertain"):
             memory_table.memory_from_idle(idle_data, allow_missing_counters=True)
 
     def test_memory_payload_passes_the_options_to_idle(self) -> None:
@@ -391,7 +391,7 @@ class SummaryTests(unittest.TestCase):
         with mock.patch.object(summary, "idle_payload", return_value=idle_data), mock.patch.object(
             summary.draws, "draws_payload"
         ) as draw_mock:
-            with self.assertRaisesRegex(memory_table.MemoryError, "uncertain"):
+            with self.assertRaisesRegex(memory_table.MemoryTableError, "uncertain"):
                 summary.summary_payload(make_session())
         draw_mock.assert_not_called()
 

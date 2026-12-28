@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import compare_passes, draws, memory_table, shader_lines, summary
+from . import compare_passes, draws, memory_table, summary
 from .compare import compare_v1_v2
 from .hot import STAGES, HotError, hot_payload, render_hot
 from .idle import IdleError, idle_payload, render_idle
@@ -62,7 +62,6 @@ _MODULE_COMMANDS = {
     "draws": draws,
     "memory": memory_table,
     "summary": summary,
-    "lines": shader_lines,
 }
 
 

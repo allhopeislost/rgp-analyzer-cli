@@ -176,6 +176,15 @@ Heavy commands (`decode-sqtt`, `dispatch-isa-map`, `shader-triage`) now cache JS
 - `passes`
   Every pass and shader of a gfx1100 RADV capture, sorted by share of the wave cycles, with early exits of
   conditional branches and estimated layers for pixel passes. See below.
+- `draws`
+  Draws, sizes, waves and fill per pass of a gfx1100 RADV capture. See below.
+- `memory`
+  Memory counters per pass of a gfx1100 RADV capture: cache hits, memory busy and stalled, estimated local video
+  memory. See below.
+- `summary`
+  Short overview of the dearest passes of a gfx1100 RADV capture with their probable limit and draw size. See below.
+- `compare-passes`
+  Two gfx1100 RADV captures side by side per pass, with own time, wave cycles and SPM counters. See below.
 - `trace-quality`
   The capture-level evidence report. It lists chunk IDs/versions/sizes, ASIC identity and the active SE/CU mask,
   submit classification (main frame vs startup/upload), SQTT stream coverage, optional native decode quality,
@@ -325,6 +334,119 @@ target.
 The figures are estimates: threads include helper pixels and small triangles raise the figure; pixels rejected
 early by the depth test do not count; MSAA and sample shading cannot be seen in the stream. Geometry rows do not
 show threads or layers. The share of pixel wave time with an uncertain pass name is reported.
+
+## Comparing two captures pass by pass: `compare-passes`
+
+```bash
+rgp-analyzer compare-passes before.rgp after.rgp          # passes side by side with their change
+rgp-analyzer compare-passes before.rgp after.rgp --json   # for a script
+```
+
+For RADV captures of gfx1100 with instruction timing. Each capture is read with `passes` (wave cycles and waves per
+pass) and `idle` (own time, average waves and SPM counters per pass). Passes are matched by their display name. Both
+captures must have the same chip and the same slot capacity, and neither may have uncertain pass names.
+
+Per pass it shows own time, wave cycles, waves, average waves, memory stalled and an estimated VRAM total for both
+captures, and the change from baseline to candidate (candidate minus baseline, and as a fraction of baseline when
+baseline is not zero). The estimated VRAM total is the VRAM bytes per second of the pass times its own time. A pass
+that appears in only one capture is marked `only in baseline` or `only in candidate` and sorted after the matched
+passes. Matched passes are sorted by the absolute change in wave cycles.
+
+The verdict comes from the relative change of own time **and** wave cycles:
+
+- `heavier`: both rose by more than 10 %.
+- `lighter`: both fell by more than 10 %.
+- `same`: both stayed within -10 % to +10 %, including exactly 10 %.
+- `mixed`: anything else, for example one figure moving more than the other.
+- `unclear`: the pass name is uncertain.
+
+What the figures are, and are not:
+
+- The captures are **not** a baseline and may not show the same view, so a difference is not proof of a change.
+- Wave cycles cover the followed SIMDs only, as in `passes`.
+- Passes overlap, so the differences do not add up to frame time.
+- The command does not predict what a change is worth; measure with the change made.
+
+Refused (exit code 1): an error from `passes` or `idle`, or uncertain pass names, in either capture (the message names
+the capture); different chips; different slot capacities.
+
+## Draws per pass: `draws`
+
+```bash
+rgp-analyzer draws capture.rgp          # draws, sizes, waves and fill per pass
+rgp-analyzer draws capture.rgp --json   # for a script
+```
+
+For RADV captures of gfx1100 with instruction timing. For every pass the report counts the draw commands and
+dispatches issued under its debug label, adds up the indices and instances of the draws, and shows the time and
+average waves of the pass and the share of the card that fill brings. The pass time and fill come from the same
+wave timeline and checks as `idle`; pass names are marked uncertain and time and fill are withheld when the
+leave-one-out check or the share of wave time without a certain pass fails.
+
+The size of a draw comes from the `VGT_NUM_INDICES` register writes (`0xc24c`) between its draw event and the next
+event in the stream. Draws with no recorded index count are counted in `draws`, not in `draws_with_size`, and their
+size is not taken from the previous draw. A draw command that issues several sub-draws (indirect count) has one
+index count for each; their sum is its size. `VGT_NUM_INSTANCES` (`0xc24d`) is a state register: the last written
+value holds until it changes, and instances are unknown before it is first written. When fewer than 90 % of the
+direct draws (`Draw` and `DrawIndexed`) have a recorded index count, the index figures are withheld with a note.
+
+What the figures are, and are not:
+
+- `indices` are indices, not triangles; vertices can be shared by an index buffer.
+- `draws_small` counts sized draws with at most 300 indices (300 counts, 301 does not).
+- `fill` is the time-weighted average waves of the pass over its own time divided by capacity. Waves of other
+  passes running at the same time do not count.
+- The stream holds no time per draw, so the report has no time or cost per draw and no frame share.
+- Dispatches are counted, not sized: their thread groups are not part of this report.
+
+## Memory counters per pass: `memory`
+
+```bash
+rgp-analyzer memory capture.rgp           # one table row per pass, sorted by own time
+rgp-analyzer memory capture.rgp --json    # for a script
+```
+
+For RADV captures of gfx1100 with instruction timing and SPM counters. It runs `idle` and puts the pass time,
+average waves and SPM counters per pass in one table. The columns are: pass name, own time in us, fill percent
+(average waves over the slot capacity), samples, coverage percent of the pass time, L0/L1/L2 cache hit rates,
+memory unit busy and stalled, estimated local video memory in GB/s, and the estimated MB moved over the pass time.
+`-` means not known. A pass with under 5 samples still shows its sample count and coverage, says `too few samples`
+and has `-` in every counter column.
+
+What the figures are, and are not:
+
+- Cache hit rates are sums of hits over sums of requests; busy and stalled are sums over Gpu Busy Cycles. They are
+  not averages of percentages.
+- GB/s is local video memory bytes per second over the sample length. MB is that rate times the pass own time and
+  is an estimate. Samples cover only part of each pass and passes overlap, so the MB column is not frame traffic.
+- The capture makes the submit longer than an ordinary frame; these figures are no baseline.
+
+Refused (exit code 1): an error from `idle`; no SPM counters in the capture (or the counters are unavailable); or
+uncertain pass names.
+
+## Short overview: `summary`
+
+```bash
+rgp-analyzer summary capture.rgp              # the 6 dearest passes with their probable limit
+rgp-analyzer summary capture.rgp --top 10     # more passes
+rgp-analyzer summary capture.rgp --json       # for a script
+```
+
+For the same captures as `idle` and `memory`. It shows the `--top` (default 6) passes with the largest own time:
+own time in us, fill percent, memory stalled percent, a probable limit, the number of draws and the median number
+of indices per draw when `draws` can answer. The probable limit is always an estimate and is chosen in this order:
+
+- `memory` when memory stalled is known and at least 25 %;
+- `too little work` when fill is known and below 50 %;
+- `compute` when memory stalled is known;
+- `unknown` otherwise.
+
+Own time overlaps between passes and does not predict what a change is worth. Waiting on textures can look like
+`compute`; `hot` shows what the instructions wait on.
+
+Without SPM counters the command still shows the idle figures and names the reason; memory stalled and the limit
+fall back accordingly. When `draws` cannot answer, the draw columns are left out and the reason is printed as
+`draw figures unavailable: ...`. Refused (exit code 1): an error from `idle` or uncertain pass names.
 
 ## Trace quality and SPM
 
