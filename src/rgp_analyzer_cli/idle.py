@@ -27,13 +27,12 @@ __all__ = ["IdleError", "SweepResult", "sweep", "idle_payload", "render_idle", "
 _LEAVE_ONE_OUT = 0.99
 _UNCERTAIN_SHARE = 0.05
 _WITHOUT_END_LIMIT = 0.001
-_FIXED_WORK_EVENTS_PER_US = 1.0
 
 IDLE_NOTES = (
     "The capture makes this submit longer than an ordinary frame; these figures are not a baseline.",
     "Moments with no shader work can be stretched by the capture overhead.",
     "This shows where shader work is absent; it does not predict what a change is worth. Measure with the change made.",
-    '"No shader work" can still be raster setup, depth work, a copy or a clear.',
+    "A part without waves has no shader work; whether raster or depth work ran there is not visible in the capture.",
     "A wait line shows what the front end had to wait for, not that it is the cause of the idle stretch.",
 )
 
@@ -359,18 +358,11 @@ def _event_summary(
                 longest = max(longest, second - first)
             longest = max(longest, end - inside[-1])
     rate = (count / total_zero / max(1, engine_count)) if total_zero > 0 else 0.0
-    if total_zero <= 0.0:
-        work = ""
-    elif rate > _FIXED_WORK_EVENTS_PER_US:
-        work = "fixed-function work seen (raster, depth)"
-    else:
-        work = "nothing seen"
     return {
         "no_shader_work_us": total_zero,
         "events": count,
         "events_per_us_per_engine": rate,
         "longest_silence_us": longest,
-        "work": work,
     }
 
 
@@ -887,7 +879,7 @@ def render_idle(payload: dict[str, Any]) -> str:
             lines.append(
                 f"     events in the no-shader-work part: {events['events']} "
                 f"({events['events_per_us_per_engine']:.2f}/us per engine), "
-                f"longest silence {events['longest_silence_us']:.2f} us - {events['work']}"
+                f"longest silence {events['longest_silence_us']:.2f} us"
             )
         else:
             lines.append("     events in the no-shader-work part: no part without waves")

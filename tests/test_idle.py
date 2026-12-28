@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import tempfile
@@ -338,21 +339,23 @@ class EventTests(unittest.TestCase):
         with_events = idle._event_summary([1.0, 2.0, 9.0], [[0.0, 10.0]])
         self.assertEqual(with_events["events"], 3)
         self.assertAlmostEqual(with_events["longest_silence_us"], 7.0)
+        self.assertEqual(
+            set(with_events),
+            {"no_shader_work_us", "events", "events_per_us_per_engine", "longest_silence_us"},
+        )
         busy = idle._event_summary([0.1, 0.2, 0.3], [[0.0, 1.0]])
-        self.assertEqual(busy["work"], "fixed-function work seen (raster, depth)")
+        self.assertAlmostEqual(busy["events_per_us_per_engine"], 3.0)
+        self.assertAlmostEqual(busy["longest_silence_us"], 0.7)
         without = idle._event_summary([], [[0.0, 10.0]])
         self.assertEqual(without["events"], 0)
         self.assertAlmostEqual(without["longest_silence_us"], 10.0)
-        self.assertEqual(without["work"], "nothing seen")
+        self.assertAlmostEqual(without["events_per_us_per_engine"], 0.0)
         one_each = idle._event_summary([0.5], [[0.0, 1.0]])
         self.assertAlmostEqual(one_each["events_per_us_per_engine"], 1.0)
-        self.assertEqual(one_each["work"], "nothing seen")
         two_engines_at_limit = idle._event_summary([0.2, 0.7], [[0.0, 1.0]], engine_count=2)
         self.assertAlmostEqual(two_engines_at_limit["events_per_us_per_engine"], 1.0)
-        self.assertEqual(two_engines_at_limit["work"], "nothing seen")
         two_engines_above = idle._event_summary([0.1, 0.2, 0.7, 0.8], [[0.0, 1.0]], engine_count=2)
         self.assertAlmostEqual(two_engines_above["events_per_us_per_engine"], 2.0)
-        self.assertEqual(two_engines_above["work"], "fixed-function work seen (raster, depth)")
 
     def test_barrier_without_flags_but_with_layout_transitions_still_says_unknown(self) -> None:
         entries = idle._barrier_entries([("end", 1.0, (), 3)], 0.0, 2.0)
@@ -852,10 +855,11 @@ class RefusalTests(CompilerCase):
         self.assertEqual(first["barriers"][0]["reason"], 7)
         self.assertEqual(first["barriers"][0]["flags"], ["ps_partial_flush", "flush_cb"])
         self.assertEqual(first["events"]["events"], 0)
-        self.assertEqual(first["events"]["work"], "nothing seen")
+        self.assertNotIn("work", first["events"])
         self.assertIsNone(first["longest_wave"])
         self.assertEqual(first["waits"], [])
         self.assertEqual(second["events"]["events"], 1)
+        self.assertNotIn("work", second["events"])
         self.assertAlmostEqual(second["events"]["events_per_us_per_engine"], 0.5)
         self.assertAlmostEqual(second["events"]["longest_silence_us"], 1.5)
         pairs = {(pair["before"], pair["after"]): pair for pair in payload["pairs"]}
@@ -879,7 +883,8 @@ class RefusalTests(CompilerCase):
         self.assertIn("longest wave: none", text)
         self.assertIn("no wait written here: the capture does not show the cause", text)
         self.assertIn(
-            "events in the no-shader-work part: 1 (0.50/us per engine), longest silence 1.50 us - nothing seen", text
+            "     events in the no-shader-work part: 1 (0.50/us per engine), longest silence 1.50 us",
+            text.splitlines(),
         )
         self.assertIn("zone -> none: 1 places,", text)
         self.assertIn("none -> zone: 1 places,", text)
@@ -887,6 +892,48 @@ class RefusalTests(CompilerCase):
         short = self.idle_for([data], report=report, options=IdleOptions(helper=self.walker, top=1))
         self.assertEqual(len(short["places"]), 1)
         self.assertIn("longest 1 of 2", idle.render_idle(short))
+
+    def test_places_with_many_events_and_without_draw_no_work_conclusion(self) -> None:
+        stream = ClockStream()
+        stream.clock(1000)
+        stream.gap(10)
+        stream.label("zone")
+        stream.gap(10)
+        stream.program(BASE)
+        stream.draw()
+        stream.gap(10)
+        stream.words(0x03, 7)  # barrier start, reason 7
+        stream.gap(10)
+        stream.words(0x04 | 1 << 29, 1 << 6)  # barrier end: ps_partial_flush, flush_cb
+        stream.gap(10)
+        stream.loop_wave(rounds=1, wait=4)  # 50..60, placed, pass zone
+        stream.start(0, simd=(0, 0, 1))  # 60..70, not followed
+        stream.gap(10)
+        stream.end(0, simd=(0, 0, 1))
+        stream.loop_wave(rounds=1, wait=4)  # 70..80, placed, pass zone
+        stream.gap(5)
+        for _ in range(20):
+            stream.event(0x61)  # 85, all in the gap after the waves
+        stream.gap(35)
+        stream.clock(2200)
+        data = stream.data()
+        report = make_report([data], wavefronts_per_simd=1)
+        payload = self.idle_for([data], report=report)
+        self.assertEqual(payload["places_total"], 2)
+        without, many = payload["places"]
+        self.assertEqual(without["events"]["events"], 0)
+        self.assertEqual(many["events"]["events"], 20)
+        self.assertGreater(many["events"]["events_per_us_per_engine"], 1.0)
+        for place in (without, many):
+            self.assertNotIn("work", place["events"])
+        text = idle.render_idle(payload)
+        serialized = json.dumps(payload)
+        for banned in ("fixed-function", "nothing seen", "no work seen", "really idle"):
+            self.assertNotIn(banned, text.lower())
+            self.assertNotIn(banned, serialized.lower())
+        self.assertIn("whether raster or depth work ran there is not visible in the capture", text)
+        self.assertIn("events in the no-shader-work part: 20 ", text)
+        self.assertIn("longest silence 1.50 us\n", text)
 
     def test_low_three_also_shows_the_five_percent_total(self) -> None:
         stream = ClockStream()

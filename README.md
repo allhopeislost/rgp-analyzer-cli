@@ -264,7 +264,8 @@ rgp-analyzer idle capture.rgp --json             # for a script
 For RADV captures of gfx1100 with instruction timing. The window is the longest `CMDBUF_SUBMIT`. Every wave of every
 traced shader engine is put on one timeline through the clock points in its stream; the 36-bit clock wraps are
 unwrapped and its upper bits come from the submit timestamp. The report is about **no shader work**, not about an
-idle GPU: raster setup, depth work, a copy or a clear can still run.
+idle GPU: a part without waves has no shader work, but whether raster or depth work ran there is not visible in the
+capture.
 
 A wave that was followed gets the label of the last draw or dispatch with its shader on or before its start. A wave
 on an untraced SIMD gets the pass of its previous and next followed wave of the same kind on the same engine when
@@ -286,9 +287,9 @@ What the figures are, and are not:
   of the waves running just before it and at the first moment above the threshold after it.
 - `events` are the hardware front-end event packets (`0x61`) in the part of the place without waves. The
   capture's own marker events (`0xe1`) and its trace start, stop and finish events (types 51, 52 and 55) are not
-  counted. They are repeated in the stream of each engine, so the rate is divided by the number of engines and
-  shown per engine. Over 1 event per us per engine is reported as fixed-function work seen; up to that (none or
-  almost none) as nothing seen. The longest silence is the longest gap between events or boundaries inside that
+  counted. The remaining packets are state, flush and timestamp messages: they prove neither that raster or depth
+  work ran nor that it did not. They are repeated in the stream of each engine, so the rate is divided by the number
+  of engines and shown per engine. The longest silence is the longest gap between events or boundaries inside that
   part.
 - Barriers are reported by their marker bit names. RADV sometimes records the real wait later, so an end marker with
   no flags is shown as "barrier recorded, wait type not known".
