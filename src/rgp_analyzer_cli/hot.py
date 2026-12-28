@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .loops import shader_loops
 from .models import CaptureSession, HotOptions
 from .native_decode import repo_root
 from .pal_elf import PalElfError, adapt_pal_elf
@@ -464,6 +465,7 @@ def _describe_shader(
             for address in sorted(hit)
             if code.instructions[address].kind == "b"
         ],
+        "loops": shader_loops(code, totals, program),
     }
 
 
@@ -576,6 +578,18 @@ def render_hot(payload: dict[str, Any], *, branches: bool = False) -> str:
         lines.append("   share    each        a wave")
         for item in shader["instructions"]:
             lines += _render_instruction(item)
+        if shader.get("loops"):
+            lines.append("  loops: rounds a wave, share of its wave cycles and of that in s_wait")
+            for loop in shader["loops"]:
+                lines.append(
+                    f"    {loop['start'][-6:]}-{loop['end'][-6:]}  {loop['rounds']:5.1f} rounds  "
+                    f"{loop['share']:5.1%} of wave cycles, {loop['wait_share']:4.0%} in s_wait"
+                )
+                lines += [
+                    f"      behind s_cbranch_execz at {guard['address'][-6:]}: ran in "
+                    f"{guard['rounds']:.1f} of {loop['rounds']:.1f} rounds (some thread took part)"
+                    for guard in loop["guarded"]
+                ]
         if branches and shader["branches"]:
             lines.append("  branches: times, taken")
             lines += [
