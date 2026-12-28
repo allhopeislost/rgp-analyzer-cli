@@ -3,8 +3,10 @@
 The list has one row per pass and shader, sorted by share of the wave cycles. The walker groups the waves of each
 shader by the outcome of every conditional branch at its first visit; the short side of a branch is an early exit
 when it is taken by at least 1 % of the waves, its average remaining instructions are at most one third of the other
-side, and the difference is at least 10 % of the other side's average wave length. A wave belongs to its first
-early exit in execution order, so the exits and "ran on" exclude each other and add up to 100 %.
+side, and the difference is at least 10 % of the other side's average wave length. The outcome must also skip code
+that carried at least 10 % of the shader's packets: reachable over the static code from the other outcome but not
+from this one. A wave belongs to its first early exit in execution order, so the exits and "ran on" exclude each
+other and add up to 100 %; exits left under 1 % of the waves after that are grouped as other exits.
 
 For pixel passes the threads of all pixel waves with a certain pass name are divided by the target size from the
 window or viewport scissor registers in the stream. A pass with more than one target size shows its sizes and no
@@ -21,7 +23,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from . import hot, spm, wave_timeline
 from .idle import _display_pass
@@ -43,12 +45,14 @@ __all__ = [
     "render_passes",
     "parse_path_lines",
     "select_early_exits",
+    "skipped_instructions",
     "target_size",
 ]
 
 _EARLY_MIN_WAVE_SHARE = Fraction(1, 100)
 _EARLY_MAX_REST_DIVISOR = 3
 _EARLY_DIFF_WAVE_SHARE = Fraction(1, 10)
+_EARLY_SKIPPED_PACKET_SHARE = Fraction(1, 10)
 _REFERENCE_TOLERANCE = 0.10
 _BEGIN_RENDER_PASS = 31
 _MARKER_GENERAL_API = 6
@@ -142,6 +146,78 @@ def parse_path_lines(text: str) -> tuple[
     return groups, jumps
 
 
+def parse_instruction_hits(text: str) -> dict[tuple[int, int], int]:
+    """Hits per ``(program, instruction address)`` from the walker's ``I`` lines, added over all streams."""
+    hits: dict[tuple[int, int], int] = {}
+    for line in text.splitlines():
+        fields = line.split("\t")
+        if fields and fields[0] == "I" and len(fields) >= 4:
+            key = (int(fields[1], 16), int(fields[2], 16))
+            hits[key] = hits.get(key, 0) + int(fields[3])
+    return hits
+
+
+def skipped_instructions(code: hot.Code, program: int, branch: int, taken: bool) -> set[int]:
+    """Addresses skipped by one outcome of a conditional branch, from the static control flow.
+
+    The reached set of each outcome follows next and jump edges, loops included. What the other outcome reaches and
+    this one does not is skipped. A jump to a register leaves the control flow unknown, so that branch has no
+    skipped set and is never an exit.
+    """
+    entry = code.entries.get(program)
+    if entry is not None and entry in code.order:
+        universe = set(code.order[entry])
+    else:
+        universe = set(code.instructions)
+    instruction = code.instructions.get(branch)
+    if (
+        instruction is None
+        or branch not in universe
+        or not instruction.text.startswith("s_cbranch")
+        or not instruction.jump
+        or instruction.jump not in universe
+    ):
+        return set()
+    next_address = branch + instruction.size
+    if taken:
+        starts = [instruction.jump]
+        other_starts = [next_address]
+    else:
+        starts = [next_address]
+        other_starts = [instruction.jump]
+
+    def reachable(start_addresses: list[int]) -> set[int] | None:
+        seen: set[int] = set()
+        stack = [address for address in start_addresses if address in universe]
+        while stack:
+            address = stack.pop()
+            if address in seen or address not in universe:
+                continue
+            item = code.instructions.get(address)
+            if item is None:
+                continue
+            if item.kind == "j":
+                return None
+            seen.add(address)
+            if item.kind == "X":
+                continue
+            if item.kind == "b":
+                if item.text.startswith("s_cbranch"):
+                    stack.append(item.address + item.size)
+                    stack.append(item.jump)
+                elif item.jump:
+                    stack.append(item.jump)
+                continue
+            stack.append(item.address + item.size)
+        return seen
+
+    own = reachable(starts)
+    other = reachable(other_starts)
+    if own is None or other is None:
+        return set()
+    return other - own
+
+
 def _render_pass_begins(writes: list[tuple[Any, ...]]) -> list[float]:
     """Times of render pass begin markers (general API marker 31, begin phase)."""
     reader = MarkerReader()
@@ -206,11 +282,14 @@ def select_early_exits(
     program: int,
     groups: dict[tuple[tuple[int, bool], ...], list[int]],
     jumps: dict[tuple[int, int, bool], list[int]],
+    code: hot.Code,
+    hits: Mapping[tuple[int, int], int],
 ) -> dict[str, Any] | None:
     """Choose early exits of one shader and attribute its wave groups to their first selected exit.
 
     ``groups`` maps a first-visit outcome signature to ``[waves, cycles, packets]``; ``jumps`` maps
     ``(program, branch address, taken)`` to ``[waves, cycles, packets, rest_packets, rest_cycles]``.
+    ``hits`` maps ``(program, instruction address)`` to packets there in the stream.
     """
     total_waves = sum(item[0] for item in groups.values())
     total_cycles = sum(item[1] for item in groups.values())
@@ -235,6 +314,10 @@ def select_early_exits(
             # 10 % of the other side's average wave length in packets (instructions).
             if other_rest * own_waves - own_rest * other_waves < _EARLY_DIFF_WAVE_SHARE * other_packets * own_waves:
                 continue
+            skipped = skipped_instructions(code, program, branch, taken)
+            skipped_packets = sum(hits.get((program, address), 0) for address in skipped)
+            if skipped_packets < total_packets * _EARLY_SKIPPED_PACKET_SHARE:
+                continue
             chosen[(branch, taken)] = {
                 "own_waves": own_waves,
                 "own_rest": own_rest,
@@ -254,9 +337,15 @@ def select_early_exits(
         target[1] += payload[1]
         target[2] += payload[2]
     exits: list[dict[str, Any]] = []
+    other_exits = [0, 0, 0]
     for (branch, taken) in sorted(chosen):
         stats = chosen[(branch, taken)]
         waves, cycles, packets = attributed[(branch, taken)]
+        if waves < total_waves * _EARLY_MIN_WAVE_SHARE:
+            other_exits[0] += waves
+            other_exits[1] += cycles
+            other_exits[2] += packets
+            continue
         exits.append(
             {
                 "branch": branch,
@@ -280,6 +369,14 @@ def select_early_exits(
         "total_cycles": total_cycles,
         "total_packets": total_packets,
         "exits": exits,
+        "other_exits": {
+            "waves": other_exits[0],
+            "cycles": other_exits[1],
+            "packets": other_exits[2],
+            "share_waves": other_exits[0] / total_waves,
+            "share_cycles": other_exits[1] / total_cycles if total_cycles else 0.0,
+            "average_instructions": other_exits[2] / other_exits[0] if other_exits[0] else 0.0,
+        },
         "ran_on": {
             "waves": ran_on[0],
             "cycles": ran_on[1],
@@ -372,6 +469,8 @@ def _layer_payloads(
         else:
             entry["layers"] = None
             entry["note"] = "no target size in the stream"
+        if entry["render_passes"] > 1 and entry["layers"] is not None:
+            entry["layers_per_rendering"] = entry["layers"] / entry["render_passes"]
         layers[name] = entry
     return layers, reference
 
@@ -387,6 +486,7 @@ class _Accumulator:
         default_factory=lambda: defaultdict(dict)
     )
     jumps: dict[tuple[int, int, bool], list[int]] = field(default_factory=dict)
+    instruction_hits: Counter[tuple[int, int]] = field(default_factory=Counter)
     row_waves: Counter[tuple[str | None, int]] = field(default_factory=Counter)
     row_cycles: Counter[tuple[str | None, int]] = field(default_factory=Counter)
     pixel_threads: Counter[str] = field(default_factory=Counter)
@@ -413,6 +513,8 @@ def _add_path_lines(
         bucket[2] += packets
         bucket[3] += rest_packets
         bucket[4] += rest_cycles
+    for key, count in parse_instruction_hits(text).items():
+        acc.instruction_hits[key] += count
 
 
 def _add_waves(
@@ -485,10 +587,11 @@ def _collect_early_exits(
     code: hot.Code,
     groups: dict[int, dict[tuple[tuple[int, bool], ...], list[int]]],
     jumps: dict[tuple[int, int, bool], list[int]],
+    hits: Mapping[tuple[int, int], int],
 ) -> dict[int, dict[str, Any]]:
     early_by_program: dict[int, dict[str, Any]] = {}
     for program, program_groups in groups.items():
-        early = select_early_exits(program, program_groups, jumps)
+        early = select_early_exits(program, program_groups, jumps, code, hits)
         if early is None:
             continue
         for exit_item in early["exits"]:
@@ -574,7 +677,7 @@ def passes_payload(session: CaptureSession, options: PassesOptions) -> dict[str,
     if acc.pass_facts is None:
         acc.pass_facts = _PassFacts(defaultdict(set), Counter(), defaultdict(set))
     layers_by_pass, reference = _layer_payloads(acc.pass_facts, acc.pixel_threads)
-    early_by_program = _collect_early_exits(code, acc.groups, acc.jumps)
+    early_by_program = _collect_early_exits(code, acc.groups, acc.jumps, acc.instruction_hits)
     rows = _build_rows(acc, layers_by_pass, early_by_program, code)
     uncertain_share = acc.uncertain_pixel_cycles / acc.total_pixel_cycles if acc.total_pixel_cycles else 0.0
     return {
@@ -594,7 +697,8 @@ def passes_payload(session: CaptureSession, options: PassesOptions) -> dict[str,
 
 def _render_early(early: dict[str, Any]) -> list[str]:
     lines: list[str] = []
-    if early["exits"]:
+    other = early["other_exits"]
+    if early["exits"] or other["waves"]:
         lines.append("  early exits of this shader:")
         for item in early["exits"]:
             jump = item["jump"]
@@ -604,6 +708,11 @@ def _render_early(early: dict[str, Any]) -> list[str]:
                 f"jump {jump['address']} {jump['text']} {taken} ({item['wording']}); "
                 f"{item['average_instructions']:.0f} instructions a wave against "
                 f"{item['other_side_average_instructions']:.0f} on the other side"
+            )
+        if other["waves"]:
+            lines.append(
+                f"    other exits (each under 1%): {other['share_waves']:.1%} of waves, "
+                f"{other['share_cycles']:.1%} of cycles"
             )
         ran_on = early["ran_on"]
         lines.append(
@@ -650,6 +759,11 @@ def _render_layers(layers: dict[str, Any] | None) -> list[str]:
         lines.append(
             f"  renderings in this pass: {layers['render_passes']} (all targets count together)"
         )
+        if layers.get("layers_per_rendering") is not None:
+            lines.append(
+                f"  layers per rendering: about {layers['layers_per_rendering']:.2f} per rendering, "
+                "if each has its own target"
+            )
     return lines
 
 

@@ -201,19 +201,24 @@ those agree; otherwise it is uncertain. Pass names are marked uncertain and the 
 
 What the figures are, and are not:
 
-- `no shader work` is time in the window with no wave running on any traced SIMD of any engine.
+- `no shader work` is time in the window with no wave running on any traced SIMD of any engine. All SIMDs of all
+  active engines are followed for wave starts and ends; only instructions are limited to one SIMD per engine.
 - `at most 5 % of the slots` includes time with no waves and time with at most 5 % of the capacity running
   (`--low` changes the percentage). Capacity is the active CUs times 2 SIMDs times the wave slots of a SIMD
   (2560 on a full 80-CU gfx1100).
 - `average waves` is the time-weighted number of running waves over the window.
-- `overlap` is time with waves of two or more different certain passes at once. It is not summed over passes.
+- `overlap` is at least the time with waves of two or more different certain passes at once, because waves with an
+  uncertain pass name are not counted. It is not summed over passes.
 - A place is a contiguous stretch at most `--low` percent full. Its `pass before` and `pass after` are the majority
   of the waves running just before it and at the first moment above the threshold after it.
-- `events` are the front-end event packets (`0x61`, `0xe1`) in the part of the place without waves. Over 1 event per
-  us is reported as fixed-function work seen; up to that (none or almost none) as nothing seen. The longest silence
-  is the longest gap between events or boundaries inside that part.
+- `events` are the front-end event packets (`0x61`, `0xe1`) in the part of the place without waves. They are
+  repeated in the stream of each engine, so the rate is divided by the number of engines and shown per engine.
+  Over 1 event per us per engine is reported as fixed-function work seen; up to that (none or almost none) as
+  nothing seen. The longest silence is the longest gap between events or boundaries inside that part.
 - Barriers are reported by their marker bit names. RADV sometimes records the real wait later, so an end marker with
   no flags is shown as "barrier recorded, wait type not known".
+- The pair listing adds up the places of each pass-before and pass-after pair: its number of places, total duration
+  and the part without shader work, sorted by total duration.
 - SPM counters per pass are only joined to samples where the pass has at least 90 % of the wave time in the sample
   and both neighbours, the fill is at least 5 %, and the sample is no longer than 1.5 times the median. Hit rates are
   sum of hits over sum of requests, busy and stalled are sums over Gpu Busy Cycles, and VRAM bytes are divided by
@@ -243,10 +248,15 @@ as `hot`, not milliseconds.
 Early exits group the waves of a shader by the outcome of every conditional branch at its **first** visit. A jump
 outcome is an early exit when it is taken by at least 1 % of the shader's waves, its average remaining instructions
 after the jump are at most one third of the other outcome's, and the difference is at least 10 % of the other side's
-average wave length. A wave belongs to its first early exit in execution order, so the exits and `ran on` exclude
-each other and add up to 100 %. Each exit names the jump, whether it was taken, its share of waves and cycles, and
-its average instructions a wave against the other side. A taken exit says `leaves early`; a not-taken one says
-`takes the short path`. Whether the skipped work is unnecessary can only be told from the source code.
+average wave length. The outcome must also skip code, not just correlate with other waves: code reachable over the
+static instructions (next and jump, loops included) from the other outcome and not from this one must have carried
+at least 10 % of the shader's packets. A branch whose two sides meet again after a few instructions therefore is no
+exit, and neither is a jump to a register, whose control flow is unknown. A wave belongs to its first early exit in
+execution order, so the exits and `ran on` exclude each other and add up to 100 %. Exits left under 1 % of the waves
+after that are not shown one by one: they are added up as `other exits (each under 1%)`, so the shares still add up
+to 100 %. Each exit names the jump, whether it was taken, its share of waves and cycles, and its average
+instructions a wave against the other side. A taken exit says `leaves early`; a not-taken one says `takes the short
+path`. Whether the skipped work is unnecessary can only be told from the source code.
 
 For pixel passes, `layers` divides the threads of all pixel waves with a certain pass name (all SIMDs, no sampling)
 by the target size from the stream: the viewport scissor TL/BR (`0xa094`/`0xa095`) or, when absent, the window
@@ -255,7 +265,9 @@ its sizes are shown and there is no ratio. The reference point is the median thr
 exactly one pixel draw over the whole target (expected 1.00 to 1.05); it checks that the scale is right and is not
 a divisor. Without a reference, or when it deviates more than 10 % from 1, layer counts are withheld and only the
 ratio to the largest full-screen pass (among those reference passes) is shown. A pass with
-more than one render pass begin marker reports how many renderings it has, because all targets count together.
+more than one render pass begin marker reports how many renderings it has, because all targets count together, and
+also shows its layers divided by the number of renderings as about that many per rendering if each has its own
+target.
 The figures are estimates: threads include helper pixels and small triangles raise the figure; pixels rejected
 early by the depth test do not count; MSAA and sample shading cannot be seen in the stream. Geometry rows do not
 show threads or layers. The share of pixel wave time with an uncertain pass name is reported.

@@ -345,8 +345,14 @@ class EventTests(unittest.TestCase):
         self.assertAlmostEqual(without["longest_silence_us"], 10.0)
         self.assertEqual(without["work"], "nothing seen")
         one_each = idle._event_summary([0.5], [[0.0, 1.0]])
-        self.assertAlmostEqual(one_each["events_per_us"], 1.0)
+        self.assertAlmostEqual(one_each["events_per_us_per_engine"], 1.0)
         self.assertEqual(one_each["work"], "nothing seen")
+        two_engines_at_limit = idle._event_summary([0.2, 0.7], [[0.0, 1.0]], engine_count=2)
+        self.assertAlmostEqual(two_engines_at_limit["events_per_us_per_engine"], 1.0)
+        self.assertEqual(two_engines_at_limit["work"], "nothing seen")
+        two_engines_above = idle._event_summary([0.1, 0.2, 0.7, 0.8], [[0.0, 1.0]], engine_count=2)
+        self.assertAlmostEqual(two_engines_above["events_per_us_per_engine"], 2.0)
+        self.assertEqual(two_engines_above["work"], "fixed-function work seen (raster, depth)")
 
     def test_barrier_without_flags_but_with_layout_transitions_still_says_unknown(self) -> None:
         entries = idle._barrier_entries([("end", 1.0, (), 3)], 0.0, 2.0)
@@ -699,16 +705,20 @@ class RefusalTests(CompilerCase):
         self.assertEqual(first["events"]["events"], 0)
         self.assertEqual(first["events"]["work"], "nothing seen")
         self.assertEqual(second["events"]["events"], 1)
-        self.assertAlmostEqual(second["events"]["events_per_us"], 0.5)
+        self.assertAlmostEqual(second["events"]["events_per_us_per_engine"], 0.5)
         self.assertAlmostEqual(second["events"]["longest_silence_us"], 1.5)
-        pairs = {(pair["before"], pair["after"]): pair["count"] for pair in payload["pairs"]}
-        self.assertEqual(pairs, {("none", "zone"): 1, ("zone", "none"): 1})
+        pairs = {(pair["before"], pair["after"]): pair for pair in payload["pairs"]}
+        self.assertEqual(set(pairs), {("none", "zone"), ("zone", "none")})
+        self.assertEqual(pairs[("none", "zone")]["count"], 1)
+        self.assertAlmostEqual(pairs[("none", "zone")]["duration_us"], first["duration_us"])
+        self.assertAlmostEqual(pairs[("none", "zone")]["no_shader_work_us"], first["no_shader_work_us"])
         self.assertEqual(payload["passes"][0]["name"], "zone")
         self.assertAlmostEqual(payload["passes"][0]["own_us"], 3.0)
         self.assertAlmostEqual(payload["passes"][0]["avg_waves"], 1.0)
         self.assertAlmostEqual(payload["totals"]["overlap_us"], 0.0)
         text = idle.render_idle(payload)
         self.assertIn("pass names trusted", text)
+        self.assertIn("at least 0.0 us", text)
         self.assertIn("pass before: none; after: zone", text)
         self.assertIn("pass before: zone; after: none", text)
         self.assertIn("last draw label before: zone", text)
@@ -716,14 +726,45 @@ class RefusalTests(CompilerCase):
         self.assertIn("start reason 7", text)
         self.assertIn("ps_partial_flush, flush_cb", text)
         self.assertIn(
-            "events in the no-shader-work part: 1 (0.50/us), longest silence 1.50 us - nothing seen", text
+            "events in the no-shader-work part: 1 (0.50/us per engine), longest silence 1.50 us - nothing seen", text
         )
-        self.assertIn("zone -> none: 1", text)
-        self.assertIn("none -> zone: 1", text)
-        self.assertIn("zone: 3.0 us, average 1 waves, overlap 0.0 us", text)
+        self.assertIn("zone -> none: 1 places,", text)
+        self.assertIn("none -> zone: 1 places,", text)
+        self.assertIn("zone: 3.0 us, average 1 waves, overlap at least 0.0 us", text)
         short = self.idle_for([data], report=report, options=IdleOptions(helper=self.walker, top=1))
         self.assertEqual(len(short["places"]), 1)
         self.assertIn("longest 1 of 2", idle.render_idle(short))
+
+    def test_pairs_add_up_duration_and_no_shader_work_and_sort_by_duration(self) -> None:
+        spans = [
+            (0.0, 1.0, "A"),
+            (4.0, 5.0, "B"),
+            (5.0, 6.0, "A"),
+            (9.0, 10.0, "B"),
+        ]
+        result = idle.sweep(spans, (0.0, 12.0), 100, 0)
+        timeline = wave_timeline.TimelineData(
+            window_us=12.0,
+            spans=spans,
+            events=[],
+            draws=[],
+            barriers=[],
+            engines=[],
+            leave_one_out={},
+        )
+        places, total, pairs = idle._build_places(result, timeline, True, 10, [])
+        self.assertEqual(total, 3)
+        self.assertEqual(len(places), 3)
+        self.assertEqual(pairs[0]["before"], "A")
+        self.assertEqual(pairs[0]["after"], "B")
+        self.assertEqual(pairs[0]["count"], 2)
+        self.assertAlmostEqual(pairs[0]["duration_us"], 6.0)
+        self.assertAlmostEqual(pairs[0]["no_shader_work_us"], 6.0)
+        self.assertEqual(pairs[1]["before"], "B")
+        self.assertEqual(pairs[1]["after"], "none")
+        self.assertEqual(pairs[1]["count"], 1)
+        self.assertAlmostEqual(pairs[1]["duration_us"], 2.0)
+        self.assertAlmostEqual(pairs[1]["no_shader_work_us"], 2.0)
 
 
 if __name__ == "__main__":

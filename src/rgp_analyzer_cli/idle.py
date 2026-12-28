@@ -333,7 +333,9 @@ def _last_draw_before(draw_times: list[float], draw_labels: list[str], begin: fl
     return draw_labels[place] if place >= 0 else None
 
 
-def _event_summary(events: list[float], intervals: list[list[float]]) -> dict[str, Any]:
+def _event_summary(
+    events: list[float], intervals: list[list[float]], engine_count: int = 1
+) -> dict[str, Any]:
     total_zero = 0.0
     count = 0
     longest = 0.0
@@ -352,7 +354,7 @@ def _event_summary(events: list[float], intervals: list[list[float]]) -> dict[st
             for first, second in zip(inside, inside[1:]):
                 longest = max(longest, second - first)
             longest = max(longest, end - inside[-1])
-    rate = (count / total_zero) if total_zero > 0 else 0.0
+    rate = (count / total_zero / max(1, engine_count)) if total_zero > 0 else 0.0
     if total_zero <= 0.0:
         work = ""
     elif rate > _FIXED_WORK_EVENTS_PER_US:
@@ -362,7 +364,7 @@ def _event_summary(events: list[float], intervals: list[list[float]]) -> dict[st
     return {
         "no_shader_work_us": total_zero,
         "events": count,
-        "events_per_us": rate,
+        "events_per_us_per_engine": rate,
         "longest_silence_us": longest,
         "work": work,
     }
@@ -506,6 +508,7 @@ def _build_places(
     top: int,
     events: list[float],
 ) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
+    engine_count = max(1, len(timeline.engines))
     names = sweep_result.names
     uncertain_id = sweep_result.uncertain_id
     app_draws = [
@@ -537,7 +540,7 @@ def _build_places(
                 passes_inside.append("uncertain")
         else:
             passes_inside = ["uncertain"] if (inside or piece["uncertain_wave_us"] > 0) else []
-        events_info = _event_summary(events, piece["zero_intervals"])
+        events_info = _event_summary(events, piece["zero_intervals"], engine_count)
         barriers = _barrier_entries(timeline.barriers, begin, end)
         last_label = _last_draw_before(draw_times, draw_labels, begin)
         if last_label is not None:
@@ -555,13 +558,23 @@ def _build_places(
                 "events": events_info,
             }
         )
-    pairs_counter: Counter[tuple[str, str]] = Counter(
-        (place["pass_before"], place["pass_after"]) for place in all_places
-    )
-    pairs = [
-        {"before": before, "after": after, "count": count}
-        for (before, after), count in sorted(pairs_counter.items(), key=lambda item: (-item[1], item[0]))
-    ]
+    pair_totals: dict[tuple[str, str], dict[str, Any]] = {}
+    for place in all_places:
+        key = (place["pass_before"], place["pass_after"])
+        entry = pair_totals.setdefault(
+            key,
+            {
+                "before": key[0],
+                "after": key[1],
+                "count": 0,
+                "duration_us": 0.0,
+                "no_shader_work_us": 0.0,
+            },
+        )
+        entry["count"] += 1
+        entry["duration_us"] += place["duration_us"]
+        entry["no_shader_work_us"] += place["no_shader_work_us"]
+    pairs = sorted(pair_totals.values(), key=lambda item: (-item["duration_us"], item["before"], item["after"]))
     ordered = sorted(all_places, key=lambda place: (-place["duration_us"], place["begin_us"]))
     return ordered[:top], len(all_places), pairs
 
@@ -763,7 +776,7 @@ def render_idle(payload: dict[str, Any]) -> str:
     ]
     if totals["overlap_us"] is not None:
         lines.append(
-            f"  waves of 2 or more certain passes at once: {totals['overlap_us']:.1f} us "
+            f"  waves of 2 or more certain passes at once: at least {totals['overlap_us']:.1f} us "
             f"({totals['overlap_share']:.1%})"
         )
     else:
@@ -801,23 +814,26 @@ def render_idle(payload: dict[str, Any]) -> str:
         if events["no_shader_work_us"] > 0:
             lines.append(
                 f"     events in the no-shader-work part: {events['events']} "
-                f"({events['events_per_us']:.2f}/us), longest silence {events['longest_silence_us']:.2f} us - "
-                f"{events['work']}"
+                f"({events['events_per_us_per_engine']:.2f}/us per engine), "
+                f"longest silence {events['longest_silence_us']:.2f} us - {events['work']}"
             )
         else:
             lines.append("     events in the no-shader-work part: no part without waves")
 
-    lines += ["", "pairs (pass before -> pass after):"]
+    lines += ["", "pairs (pass before -> pass after, sorted by total duration):"]
     if not payload["pairs"]:
         lines.append("  none")
     for pair in payload["pairs"]:
-        lines.append(f"  {pair['before']} -> {pair['after']}: {pair['count']}")
+        lines.append(
+            f"  {pair['before']} -> {pair['after']}: {pair['count']} places, {pair['duration_us']:.2f} us total, "
+            f"{pair['no_shader_work_us']:.2f} us without shader work"
+        )
 
     lines += ["", "per pass (sorted by time):"]
     if not payload["passes"]:
         lines.append("  none")
     for row in payload["passes"]:
-        overlap = f", overlap {row['overlap_us']:.1f} us" if row["overlap_us"] is not None else ""
+        overlap = f", overlap at least {row['overlap_us']:.1f} us" if row["overlap_us"] is not None else ""
         lines.append(
             f"  {_display_pass(row['name'])}: {row['own_us']:.1f} us, average {row['avg_waves']:.0f} waves{overlap}"
         )

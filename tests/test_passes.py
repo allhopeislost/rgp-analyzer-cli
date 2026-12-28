@@ -46,6 +46,59 @@ def make_extra_code() -> hot.Code:
     return code
 
 
+def synthetic_code(base: int, items: list[tuple[str, int | None]]) -> hot.Code:
+    """Four-byte instructions from ``(text, target item)``; a branch target is relative to its next one."""
+    code = hot.Code()
+    for index, (text, target) in enumerate(items):
+        word = 0 if target is None else (target - (index + 1)) & 0xFFFF
+        code.add(hot.Instruction(base + 4 * index, 4, word, text, (0, 0)))
+    code.entries[base] = (0, 0)
+    return code
+
+
+SELECTION_ITEMS: list[tuple[str, int | None]] = [
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_cbranch_scc1 3", 8),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_endpgm", None),
+]
+NOT_TAKEN_SHORT_ITEMS: list[tuple[str, int | None]] = [
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_cbranch_scc1 3", 8),
+    ("s_mov_b32 s0, 0", None),
+    ("s_endpgm", None),
+    ("s_nop 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_endpgm", None),
+]
+NESTED_ITEMS: list[tuple[str, int | None]] = [
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_cbranch_scc1 9", 14),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_cbranch_scc1 4", 13),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_mov_b32 s0, 0", None),
+    ("s_nop 0", None),
+    ("s_endpgm", None),
+]
+
+
 class PassStream(ClockStream):
     """`ClockStream` from test_idle with scissor writes, labels, draws and paths of the test shaders."""
 
@@ -165,7 +218,19 @@ class SelectionTests(unittest.TestCase):
         }
         return jumps
 
-    def select(self, total_waves, own_waves, own_rest, other_rest, own_packets, other_packets, *, taken=True):
+    def select(
+        self,
+        total_waves,
+        own_waves,
+        own_rest,
+        other_rest,
+        own_packets,
+        other_packets,
+        *,
+        taken=True,
+        items=None,
+        hit_offset=0x04,
+    ):
         other_waves = total_waves - own_waves
         groups = self.groups_for(
             (own_waves, own_waves, own_packets),
@@ -176,7 +241,9 @@ class SelectionTests(unittest.TestCase):
         jumps = self.jumps_for(
             own_waves, own_rest, other_waves, other_rest, own_packets, other_packets, self.BRANCH, taken
         )
-        return passes.select_early_exits(self.PROGRAM, groups, jumps)
+        code = synthetic_code(self.PROGRAM, items or SELECTION_ITEMS)
+        hits = {(self.PROGRAM, self.BRANCH + hit_offset): other_packets}
+        return passes.select_early_exits(self.PROGRAM, groups, jumps, code, hits)
 
     def test_one_percent_boundary_both_sides(self) -> None:
         at_limit = self.select(1000, 10, 0, 9900, 10, 9900)
@@ -198,7 +265,9 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(below["exits"], [])
 
     def test_not_taken_can_be_the_short_path(self) -> None:
-        result = self.select(100, 50, 0, 300, 50, 1500, taken=False)
+        result = self.select(
+            100, 50, 0, 300, 50, 1500, taken=False, items=NOT_TAKEN_SHORT_ITEMS, hit_offset=0x10
+        )
         self.assertEqual(len(result["exits"]), 1)
         self.assertFalse(result["exits"][0]["taken"])
 
@@ -215,7 +284,9 @@ class SelectionTests(unittest.TestCase):
             (self.PROGRAM, b2, True): [2, 30, 20, 4, 0],
             (self.PROGRAM, b2, False): [1, 50, 60, 40, 0],
         }
-        result = passes.select_early_exits(self.PROGRAM, groups, jumps)
+        code = synthetic_code(self.PROGRAM, NESTED_ITEMS)
+        hits = {(self.PROGRAM, 0x1014): 20, (self.PROGRAM, 0x1024): 20}
+        result = passes.select_early_exits(self.PROGRAM, groups, jumps, code, hits)
         self.assertEqual(len(result["exits"]), 2)
         self.assertEqual([item["branch"] for item in result["exits"]], [b1, b2])
         waves = sum(item["waves"] for item in result["exits"]) + result["ran_on"]["waves"]
@@ -231,6 +302,157 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(result["exits"][0]["waves"], 2)
         self.assertEqual(result["exits"][1]["waves"], 2)
         self.assertEqual(result["ran_on"]["waves"], 1)
+
+
+class StaticExitTests(unittest.TestCase):
+    PROGRAM = 0x1000
+
+    def test_a_branch_that_rejoins_is_not_an_exit_while_the_second_branch_is(self) -> None:
+        items: list[tuple[str, int | None]] = [
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_cbranch_scc1 5", 6),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_cbranch_scc1 5", 13),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_nop 0", None),
+            ("s_endpgm", None),
+        ]
+        b1, b2 = self.PROGRAM + 0x10, self.PROGRAM + 0x20
+        groups = {
+            ((b1, True), (b2, True)): [2500, 2500, 25000],
+            ((b1, True), (b2, False)): [500, 500, 10000],
+            ((b1, False), (b2, True)): [5000, 5000, 50000],
+            ((b1, False), (b2, False)): [2000, 2000, 60000],
+        }
+        jumps = {
+            (self.PROGRAM, b1, True): [3000, 3000, 35000, 6000, 0],
+            (self.PROGRAM, b1, False): [7000, 7000, 110000, 70000, 0],
+            (self.PROGRAM, b2, True): [7500, 7500, 75000, 7500, 0],
+            (self.PROGRAM, b2, False): [2500, 2500, 70000, 50000, 0],
+        }
+        code = synthetic_code(self.PROGRAM, items)
+        hits = {(self.PROGRAM, 0x1014): 1000, (self.PROGRAM, 0x1024): 70000}
+        result = passes.select_early_exits(self.PROGRAM, groups, jumps, code, hits)
+        self.assertEqual(len(result["exits"]), 1)
+        self.assertEqual(result["exits"][0]["branch"], b2)
+        self.assertTrue(result["exits"][0]["taken"])
+        self.assertEqual(result["exits"][0]["waves"], 7500)
+
+    def test_a_jump_to_the_end_is_an_exit_and_skips_only_the_block_before_it(self) -> None:
+        code = synthetic_code(self.PROGRAM, SELECTION_ITEMS)
+        skipped = passes.skipped_instructions(code, self.PROGRAM, self.PROGRAM + 0x10, True)
+        self.assertEqual(skipped, {self.PROGRAM + 0x14, self.PROGRAM + 0x18, self.PROGRAM + 0x1C})
+        self.assertNotIn(self.PROGRAM + 0x20, skipped)
+
+    def test_a_break_out_of_a_loop_does_not_skip_the_code_after_the_loop(self) -> None:
+        items: list[tuple[str, int | None]] = [
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_cbranch_scc1 4", 9),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_branch -9", 0),
+            ("s_mov_b32 s0, 0", None),
+            ("s_endpgm", None),
+        ]
+        code = synthetic_code(self.PROGRAM, items)
+        skipped = passes.skipped_instructions(code, self.PROGRAM, self.PROGRAM + 0x10, True)
+        self.assertIn(self.PROGRAM + 0x14, skipped)
+        self.assertNotIn(self.PROGRAM + 0x24, skipped)
+        self.assertNotIn(self.PROGRAM + 0x28, skipped)
+
+    def test_a_jump_to_a_register_leaves_no_exit(self) -> None:
+        items: list[tuple[str, int | None]] = [
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_cbranch_scc1 3", 8),
+            ("s_mov_b32 s0, 0", None),
+            ("s_setpc_b64 s[0:1]", None),
+            ("s_nop 0", None),
+            ("s_endpgm", None),
+        ]
+        branch = self.PROGRAM + 0x10
+        groups = {((branch, True),): [50, 50, 50], ((branch, False),): [50, 50, 1500]}
+        jumps = {
+            (self.PROGRAM, branch, True): [50, 50, 50, 0, 0],
+            (self.PROGRAM, branch, False): [50, 50, 1500, 300, 0],
+        }
+        code = synthetic_code(self.PROGRAM, items)
+        hits = {(self.PROGRAM, 0x1014): 1500}
+        self.assertEqual(passes.skipped_instructions(code, self.PROGRAM, branch, True), set())
+        result = passes.select_early_exits(self.PROGRAM, groups, jumps, code, hits)
+        self.assertEqual(result["exits"], [])
+
+    def test_exits_under_one_percent_after_attribution_become_other_exits(self) -> None:
+        items: list[tuple[str, int | None]] = [
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_cbranch_scc1 5", 10),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_cbranch_scc1 5", 16),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_mov_b32 s0, 0", None),
+            ("s_nop 0", None),
+            ("s_endpgm", None),
+        ]
+        b1, b2 = self.PROGRAM + 0x10, self.PROGRAM + 0x28
+        groups = {
+            ((b1, True), (b2, True)): [10, 10, 30],
+            ((b1, True), (b2, False)): [90, 90, 270],
+            ((b1, False), (b2, True)): [5, 5, 25],
+            ((b1, False), (b2, False)): [895, 895, 5000],
+        }
+        jumps = {
+            (self.PROGRAM, b1, True): [100, 100, 300, 100, 0],
+            (self.PROGRAM, b1, False): [900, 900, 5025, 4000, 0],
+            (self.PROGRAM, b2, True): [15, 15, 55, 5, 0],
+            (self.PROGRAM, b2, False): [985, 985, 5270, 5000, 0],
+        }
+        code = synthetic_code(self.PROGRAM, items)
+        hits = {(self.PROGRAM, 0x1014): 1000, (self.PROGRAM, 0x102C): 1000}
+        result = passes.select_early_exits(self.PROGRAM, groups, jumps, code, hits)
+        self.assertEqual(len(result["exits"]), 1)
+        self.assertEqual(result["exits"][0]["branch"], b1)
+        self.assertEqual(result["exits"][0]["waves"], 100)
+        self.assertEqual(result["other_exits"]["waves"], 5)
+        self.assertEqual(result["other_exits"]["cycles"], 5)
+        total_waves = (
+            sum(item["waves"] for item in result["exits"]) + result["other_exits"]["waves"] + result["ran_on"]["waves"]
+        )
+        total_cycles = (
+            sum(item["cycles"] for item in result["exits"])
+            + result["other_exits"]["cycles"]
+            + result["ran_on"]["cycles"]
+        )
+        self.assertEqual(total_waves, 1000)
+        self.assertEqual(total_cycles, 1000)
+        result["exits"][0]["jump"] = {"address": f"{b1:x}", "text": "s_cbranch_scc1 5"}
+        result["exits"][0]["wording"] = "leaves early"
+        result["note"] = "note"
+        text = "\n".join(passes._render_early(result))
+        self.assertIn("other exits (each under 1%): 0.5% of waves, 0.5% of cycles", text)
 
 
 class TargetSizeTests(unittest.TestCase):
@@ -482,6 +704,37 @@ class LayerTests(CompilerCase):
         text = passes.render_passes(payload)
         self.assertIn("more than one size, so no single ratio or layer count", text)
         self.assertIn("renderings in this pass: 2", text)
+
+    def test_renderings_also_show_layers_per_rendering(self) -> None:
+        stream = clocked_pass_stream()
+        stream.gap(10)
+        stream.program(BASE)
+        add_pass(stream, "full", 16, 16, [(64, 1)] * 4)
+        stream.gap(1)
+        stream.begin_render_pass()
+        stream.gap(1)
+        stream.scissor(16, 16)
+        stream.label("multi")
+        stream.draw()
+        stream.pop_label()
+        stream.gap(1)
+        stream.begin_render_pass()
+        stream.gap(1)
+        stream.scissor(16, 16)
+        stream.label("multi")
+        stream.draw()
+        stream.pop_label()
+        stream.gap(5)
+        for _ in range(8):
+            stream.loop_wave(rounds=1, wait=1)
+        payload = self.passes_for([finished(stream)])
+        layers = self.row(payload, "multi")["layers"]
+        self.assertEqual(layers["render_passes"], 2)
+        self.assertAlmostEqual(layers["layers"], 2.0)
+        self.assertAlmostEqual(layers["layers_per_rendering"], 1.0)
+        text = passes.render_passes(payload)
+        self.assertIn("renderings in this pass: 2", text)
+        self.assertIn("about 1.00 per rendering, if each has its own target", text)
 
     def test_geometry_shows_no_threads_or_layers(self) -> None:
         stream = clocked_pass_stream()
