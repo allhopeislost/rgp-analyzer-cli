@@ -268,6 +268,8 @@ class TimelineData:
     barriers: list[tuple[str, float, Any, ...]]
     engines: list[dict[str, Any]]
     leave_one_out: dict[str, int] = field(default_factory=dict)
+    #: Wave time in the window by (pass name, stage) and program address; address 0 holds the waves not followed.
+    program_us: dict[tuple[str | None, int], dict[int, float]] = field(default_factory=dict)
 
 
 def build_timeline(
@@ -285,6 +287,7 @@ def build_timeline(
     window_us = (submit_end - submit_start) / ticks_per_us
     all_spans: list[tuple[float, float, str | None]] = []
     all_events: list[float] = []
+    program_us: dict[tuple[str | None, int], dict[int, float]] = {}
     report_draws: list[tuple[float, str, int, tuple[int, ...], str | None]] = []
     report_barriers: list[tuple[str, float, Any, ...]] = []
     have_report_markers = False
@@ -338,9 +341,12 @@ def build_timeline(
         spans, check = assign_passes(waves, draws)
         total_check += check["total"]
         total_ok += check["ok"]
-        for start_us, end_us, name in spans:
+        for (start_us, end_us, name), (_start, _end, program, wave_type) in zip(spans, waves):
             if end_us > 0.0 and start_us < window_us and end_us > start_us:
-                all_spans.append((max(start_us, 0.0), min(end_us, window_us), name))
+                left, right = max(start_us, 0.0), min(end_us, window_us)
+                all_spans.append((left, right, name))
+                programs = program_us.setdefault((name, _stage_of_type(wave_type)), {})
+                programs[program] = programs.get(program, 0.0) + right - left
 
         engines.append(
             {
@@ -365,4 +371,5 @@ def build_timeline(
         barriers=report_barriers,
         engines=engines,
         leave_one_out={"total": total_check, "ok": total_ok},
+        program_us=program_us,
     )

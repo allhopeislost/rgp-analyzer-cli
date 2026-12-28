@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import hot, pass_counters, spm, wave_timeline
+from . import hot, occupancy, pass_counters, spm, wave_timeline
 from .models import CaptureSession, IdleOptions
 from .wave_timeline import IdleError
 
@@ -579,7 +579,10 @@ def _build_places(
     return ordered[:top], len(all_places), pairs
 
 
-def _passes_table(sweep_result: SweepResult, trusted: bool) -> list[dict[str, Any]]:
+def _passes_table(
+    sweep_result: SweepResult, trusted: bool, max_fill: dict[str | None, float] | None = None
+) -> list[dict[str, Any]]:
+    max_fill = max_fill or {}
     if not trusted:
         own = sweep_result.wave_wall_us
         return [
@@ -588,6 +591,7 @@ def _passes_table(sweep_result: SweepResult, trusted: bool) -> list[dict[str, An
                 "own_us": own,
                 "avg_waves": (sweep_result.wave_time_us / own) if own > 0 else 0.0,
                 "overlap_us": None,
+                "max_fill": None,
             }
         ]
     rows = []
@@ -598,6 +602,7 @@ def _passes_table(sweep_result: SweepResult, trusted: bool) -> list[dict[str, An
                 "own_us": stats["own_us"],
                 "avg_waves": stats["avg_waves"],
                 "overlap_us": stats["overlap_us"],
+                "max_fill": max_fill.get(name),
             }
         )
     rows.sort(key=lambda row: (-row["own_us"], row["name"]))
@@ -691,7 +696,9 @@ def idle_payload(session: CaptureSession, options: IdleOptions) -> dict[str, Any
         "places_total": places_total,
         "places": places,
         "pairs": pairs,
-        "passes": _passes_table(result, trusted),
+        "passes": _passes_table(
+            result, trusted, occupancy.pass_max_fill(report, code.entries, timeline.program_us)
+        ),
         "counters": counters,
         "notes": list(IDLE_NOTES),
     }
