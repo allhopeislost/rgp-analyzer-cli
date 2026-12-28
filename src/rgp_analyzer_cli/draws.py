@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import hot, idle, spm, wave_timeline
+from . import hot, idle, occupancy, spm, wave_timeline
 from .idle import _display_pass
 from .models import CaptureSession
 from .pass_markers import EVENT, MarkerReader, _DISPATCHES, _DRAWS, marker_events
@@ -31,6 +31,7 @@ DRAWS_NOTES = (
     "Index counts are indices, not triangles.",
     "Fill is the time-weighted average waves of the pass over its own time divided by capacity; waves of other "
     "passes running at the same time do not count.",
+    "The maximum fill comes from the register limit per SIMD of the followed waves; other limits are not counted.",
     "The stream holds no time per draw.",
 )
 
@@ -163,8 +164,10 @@ def _rows(
     capacity: int,
     trusted: bool,
     sizes_trusted: bool,
+    max_fill: dict[str | None, float] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    max_fill = max_fill or {}
     for raw_name, entry in passes.items():
         indices_total: int | None = None
         indices_median: float | None = None
@@ -176,12 +179,14 @@ def _rows(
         own_us: float | None = None
         avg_waves: float | None = None
         fill: float | None = None
+        highest: float | None = None
         if trusted:
             stats = sweep_result.passes.get(raw_name)
             if stats is not None:
                 own_us = float(stats["own_us"])
                 avg_waves = float(stats["avg_waves"])
                 fill = avg_waves / capacity if capacity > 0 else None
+            highest = max_fill.get(raw_name)
         rows.append(
             {
                 "name": _display_pass(raw_name),
@@ -195,6 +200,7 @@ def _rows(
                 "own_us": own_us,
                 "avg_waves": avg_waves,
                 "fill": fill,
+                "max_fill": highest,
             }
         )
     rows.sort(key=lambda row: (row["own_us"] is None, -(row["own_us"] or 0.0), row["name"]))
@@ -279,7 +285,14 @@ def draws_payload(session: CaptureSession, options: DrawsOptions) -> dict[str, A
         "window_us": timeline.window_us,
         "capacity": capacity,
         "passes_trusted": trusted,
-        "passes": _rows(passes, sweep_result, capacity, trusted, sizes_trusted),
+        "passes": _rows(
+            passes,
+            sweep_result,
+            capacity,
+            trusted,
+            sizes_trusted,
+            occupancy.pass_max_fill(report, code.entries, timeline.program_us),
+        ),
         "notes": notes,
     }
 
@@ -310,7 +323,7 @@ def render_draws(payload: dict[str, Any]) -> str:
             f"small {_fmt(row['draws_small'], 'd')} (<={_SMALL_INDICES} indices), "
             f"instances {_fmt(row['instances_total'], 'd')}, "
             f"own {_fmt(row['own_us'], '.1f')} us, avg waves {_fmt(row['avg_waves'], '.1f')}, "
-            f"fill {_fmt_fill(row['fill'])}"
+            f"fill {_fmt_fill(row['fill'])} of at most {_fmt_fill(row['max_fill'])}"
         )
     return "\n".join(lines)
 

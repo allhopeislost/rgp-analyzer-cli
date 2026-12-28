@@ -77,16 +77,22 @@ def make_idle(
     }
 
 
-def pass_row(name: str, own_us: float, avg_waves: float) -> dict:
-    return {"name": name, "own_us": own_us, "avg_waves": avg_waves, "overlap_us": 0.0}
+def pass_row(name: str, own_us: float, avg_waves: float, max_fill: float | None = None) -> dict:
+    return {
+        "name": name,
+        "own_us": own_us,
+        "avg_waves": avg_waves,
+        "overlap_us": 0.0,
+        "max_fill": max_fill,
+    }
 
 
 class MemoryFromIdleTests(unittest.TestCase):
     def memory_idle(self) -> dict:
         passes = [
-            pass_row("alpha", 80.0, 600.0),
-            pass_row("beta", 200.0, 100.0),
-            pass_row("gamma", 50.0, 0.0),
+            pass_row("alpha", 80.0, 600.0, 0.75),
+            pass_row("beta", 200.0, 100.0, 0.5),
+            pass_row("gamma", 50.0, 0.0, None),
         ]
         counters = {
             "available": True,
@@ -109,6 +115,7 @@ class MemoryFromIdleTests(unittest.TestCase):
 
         beta, alpha, gamma = payload["passes"]
         self.assertAlmostEqual(beta["fill"], 0.1)
+        self.assertAlmostEqual(beta["max_fill"], 0.5)
         self.assertAlmostEqual(beta["l0_hit"], 0.9)
         self.assertIsNone(beta["l1_hit"])
         self.assertIsNone(beta["l2_hit"])
@@ -118,6 +125,7 @@ class MemoryFromIdleTests(unittest.TestCase):
         self.assertIsNone(beta["vram_mb_estimated"])
 
         self.assertAlmostEqual(alpha["fill"], 0.6)
+        self.assertAlmostEqual(alpha["max_fill"], 0.75)
         self.assertAlmostEqual(alpha["coverage"], 0.8)
         self.assertEqual(alpha["samples"], 10)
         self.assertFalse(alpha["too_few"])
@@ -132,6 +140,7 @@ class MemoryFromIdleTests(unittest.TestCase):
         self.assertEqual(gamma["samples"], 2)
         self.assertAlmostEqual(gamma["coverage"], 0.4)
         self.assertTrue(gamma["too_few"])
+        self.assertIsNone(gamma["max_fill"])
         for field in (
             "l0_hit",
             "l1_hit",
@@ -198,22 +207,31 @@ class MemoryFromIdleTests(unittest.TestCase):
         text = memory_table.render_memory(payload)
         lines = text.splitlines()
         header = next(line for line in lines if line.split()[:1] == ["pass"])
-        for column in ("us", "fill%", "samples", "cover%", "L0", "L1", "L2", "busy", "stall", "GB/s", "MB"):
+        for column in ("us", "fill%", "max%", "samples", "cover%", "L0", "L1", "L2", "busy", "stall", "GB/s", "MB"):
             self.assertIn(column, header)
+        self.assertLess(header.index("fill%"), header.index("max%"))
         beta_line = next(line for line in lines if line.startswith("beta"))
         alpha_line = next(line for line in lines if line.startswith("alpha"))
         gamma_line = next(line for line in lines if line.startswith("gamma"))
         self.assertLess(lines.index(beta_line), lines.index(alpha_line))
         self.assertIn("200.0", beta_line)
         self.assertIn("10.0", beta_line)
+        self.assertIn("50.0", beta_line)
         self.assertIn(" - ", beta_line)
         self.assertIn("80.0", alpha_line)
         self.assertIn("60.0", alpha_line)
+        self.assertIn("75.0", alpha_line)
         self.assertIn("90.0", alpha_line)
         self.assertIn("250", alpha_line)
         self.assertIn("20.0", alpha_line)
         self.assertIn("too few samples", gamma_line)
         self.assertIn(" - ", gamma_line)
+        notes = "\n".join(payload["notes"])
+        self.assertIn("worst texture unit", notes)
+        self.assertIn("proves nothing", notes)
+        self.assertIn("Busy is high in almost every pass", notes)
+        self.assertIn("max%", notes)
+        self.assertIn("followed waves", notes)
 
     def test_run_reports_refusal_on_stderr_with_exit_one(self) -> None:
         args = argparse.Namespace(
@@ -252,29 +270,66 @@ class MemoryFromIdleTests(unittest.TestCase):
 
 
 class ProbableLimitTests(unittest.TestCase):
-    def test_memory_at_the_quarter_edge(self) -> None:
-        self.assertEqual(summary.probable_limit(0.25, 0.9), "memory")
-        self.assertEqual(summary.probable_limit(0.30, 0.1), "memory")
-        self.assertEqual(summary.probable_limit(0.249, 0.5), "compute")
+    _LOW_STALL = 0.03
+    _MEDIUM_STALL = 0.40
+    _HIGH_STALL = 0.30
+    _QUARTER_STALL = 0.25
+    _JUST_BELOW_QUARTER = 0.249
+    _LIVE_FILL = 0.22
+    _MOST_FILL = 0.398
+    _JUST_BELOW_MOST = 0.399
+    _FULL_FILL = 0.96
+    _LOW_FILL = 0.2
+    _SEVEN_WAVE_MAX = 0.4375  # 7 of 16 waves
+    _FULL_MAX = 1.0
+    _SIXTY_MAX = 0.6  # two thirds of the fill below is exactly 0.4
 
-    def test_fill_edge_and_order(self) -> None:
-        self.assertEqual(summary.probable_limit(0.249, 0.499), "too little work")
-        self.assertEqual(summary.probable_limit(0.1, 0.50), "compute")
-        self.assertEqual(summary.probable_limit(0.1, 0.499), "too little work")
+    def test_too_little_work_below_two_thirds_of_the_maximum(self) -> None:
+        self.assertEqual(
+            summary.probable_limit(self._LOW_STALL, self._LIVE_FILL, self._SEVEN_WAVE_MAX),
+            "too little work",
+        )
+        self.assertEqual(
+            summary.probable_limit(None, self._JUST_BELOW_MOST, self._SIXTY_MAX),
+            "too little work",
+        )
 
-    def test_unknown_when_stalled_is_missing(self) -> None:
-        self.assertEqual(summary.probable_limit(None, 0.499), "too little work")
-        self.assertEqual(summary.probable_limit(None, 0.50), "unknown")
-        self.assertEqual(summary.probable_limit(None, None), "unknown")
+    def test_registers_come_before_memory_and_at_the_two_thirds_edge(self) -> None:
+        self.assertEqual(
+            summary.probable_limit(self._LOW_STALL, self._MOST_FILL, self._SEVEN_WAVE_MAX),
+            "registers",
+        )
+        self.assertEqual(
+            summary.probable_limit(self._MEDIUM_STALL, self._MOST_FILL, self._SEVEN_WAVE_MAX),
+            "registers",
+        )
+        self.assertEqual(summary.probable_limit(None, 0.4, self._SIXTY_MAX), "registers")
+
+    def test_memory_possible_at_the_quarter_edge_and_compute_below_it(self) -> None:
+        self.assertEqual(
+            summary.probable_limit(self._QUARTER_STALL, self._FULL_FILL, self._FULL_MAX),
+            "memory possible",
+        )
+        self.assertEqual(
+            summary.probable_limit(self._JUST_BELOW_QUARTER, self._FULL_FILL, self._FULL_MAX),
+            "compute",
+        )
+        self.assertEqual(
+            summary.probable_limit(self._HIGH_STALL, self._LOW_FILL, None),
+            "memory possible",
+        )
+
+    def test_unknown_when_stalled_and_maximum_are_missing(self) -> None:
+        self.assertEqual(summary.probable_limit(None, self._LOW_FILL, None), "unknown")
 
 
 class SummaryTests(unittest.TestCase):
     def summary_idle(self) -> dict:
         passes = [
-            pass_row("alpha", 300.0, 900.0),
-            pass_row("beta", 200.0, 300.0),
-            pass_row("gamma", 100.0, 700.0),
-            pass_row("uncertain", 999.0, 0.0),
+            pass_row("alpha", 300.0, 900.0, 1.0),
+            pass_row("beta", 200.0, 300.0, 1.0),
+            pass_row("gamma", 100.0, 700.0, 1.0),
+            pass_row("uncertain", 999.0, 0.0, None),
         ]
         counters = {
             "available": True,
@@ -317,12 +372,14 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNone(payload["draws_note"])
         self.assertEqual([row["name"] for row in payload["passes"]], ["alpha", "beta"])
         alpha, beta = payload["passes"]
-        self.assertEqual(alpha["probable_limit"], "memory")
+        self.assertEqual(alpha["probable_limit"], "memory possible")
         self.assertAlmostEqual(alpha["fill"], 0.9)
+        self.assertAlmostEqual(alpha["max_fill"], 1.0)
         self.assertAlmostEqual(alpha["mem_stalled"], 0.27)
         self.assertEqual(alpha["draws"], 10)
         self.assertAlmostEqual(alpha["indices_median"], 1500.0)
         self.assertEqual(beta["probable_limit"], "too little work")
+        self.assertAlmostEqual(beta["max_fill"], 1.0)
         self.assertEqual(beta["draws"], 20)
         self.assertIsNone(beta["indices_median"])
         self.assertIn("estimate", payload["notes"][0])
@@ -335,15 +392,19 @@ class SummaryTests(unittest.TestCase):
         self.assertIn("probable limit (estimate)", text)
         self.assertIn("median indices", text)
         self.assertIn("draws", text)
+        self.assertIn("max%", text)
         self.assertNotIn("draw figures unavailable", text)
         self.assertIn("hot", text)
         self.assertIn("does not predict", text)
+        self.assertIn("worst texture unit", text)
+        self.assertIn("Busy is high in almost every pass", text)
         alpha_line = next(line for line in text.splitlines() if line.startswith("alpha"))
         beta_line = next(line for line in text.splitlines() if line.startswith("beta"))
         self.assertIn("300.0", alpha_line)
         self.assertIn("90.0", alpha_line)
+        self.assertIn("100.0", alpha_line)
         self.assertIn("27.0", alpha_line)
-        self.assertIn("memory", alpha_line)
+        self.assertIn("memory possible", alpha_line)
         self.assertIn("10", alpha_line)
         self.assertIn("1500.0", alpha_line)
         self.assertIn("too little work", beta_line)
@@ -370,7 +431,7 @@ class SummaryTests(unittest.TestCase):
 
     def test_without_spm_idle_figures_are_still_shown(self) -> None:
         idle_data = make_idle(
-            [pass_row("alpha", 300.0, 900.0), pass_row("beta", 200.0, 300.0)],
+            [pass_row("alpha", 300.0, 900.0, 1.0), pass_row("beta", 200.0, 300.0, 1.0)],
             {"available": False, "note": "No SPM counters in this capture."},
         )
         with mock.patch.object(summary, "idle_payload", return_value=idle_data), mock.patch.object(
@@ -402,7 +463,7 @@ class SummaryTests(unittest.TestCase):
 
     def test_draws_are_matched_by_display_name(self) -> None:
         idle_data = make_idle(
-            [pass_row("", 100.0, 800.0)],
+            [pass_row("", 100.0, 800.0, 1.0)],
             {"available": True, "passes": {"": make_counter_entry(stalled=0.1, busy=0.8)}},
         )
         draws_data = {"passes": [{"name": "(outside any label)", "draws": 3, "indices_median": 12.0}]}

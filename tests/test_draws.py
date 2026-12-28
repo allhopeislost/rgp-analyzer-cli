@@ -122,6 +122,8 @@ class PayloadTests(DrawsCase):
         self.assertGreater(first["own_us"], 0.0)
         self.assertIsNotNone(first["avg_waves"])
         self.assertAlmostEqual(first["fill"], first["avg_waves"] / 32)
+        self.assertIn("max_fill", first)
+        self.assertIsNone(first["max_fill"])
 
         self.assertEqual(second["draws"], 1)
         self.assertEqual(second["draws_with_size"], 1)
@@ -153,8 +155,22 @@ class PayloadTests(DrawsCase):
         self.assertIn(
             "compute: 0 draws, 1 dispatches, indices total -, median -, small - (<=300 indices), instances -,", text
         )
+        self.assertIn("fill ", text)
+        self.assertIn(" of at most -", text)
         self.assertLess(text.index("  first:"), text.index("  second:"))
         self.assertLess(text.index("  second:"), text.index("  compute:"))
+
+    def test_max_fill_lands_in_the_row_and_text(self) -> None:
+        max_fill = 0.4375
+        with mock.patch.object(draws.occupancy, "pass_max_fill", return_value={"first": max_fill}):
+            payload = self.draws_for(draw_stream())
+        by_name = {row["name"]: row for row in payload["passes"]}
+        self.assertAlmostEqual(by_name["first"]["max_fill"], max_fill)
+        self.assertIsNone(by_name["second"]["max_fill"])
+        self.assertIsNone(by_name["compute"]["max_fill"])
+        text = draws.render_draws(payload)
+        self.assertIn("of at most 43.8%", text)
+        self.assertIn("of at most -", text)
 
     def test_under_90_percent_of_direct_draws_with_a_count_withholds_sizes(self) -> None:
         payload = self.draws_for(refusal_stream())

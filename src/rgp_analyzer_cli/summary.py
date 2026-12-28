@@ -18,12 +18,17 @@ __all__ = ["SummaryOptions", "summary_payload", "probable_limit", "render_summar
 
 _TOP_DEFAULT = 6
 _MEMORY_STALLED = 0.25
-_LOW_FILL = 0.50
+_REGISTER_LIMIT = 0.99
+_TOO_LITTLE_SHARE = (2, 3)  # fill below two thirds of the maximum
 
 _EXPLANATION = (
-    "Probable limit is an estimate: memory at 25 % or more stalled, too little work below 50 % fill, otherwise "
-    "compute when stalled is known. Own time overlaps between passes and does not predict what a change is "
-    "worth; waiting on textures can look like compute, hot shows what waits."
+    "Probable limit is an estimate, in this order: too little work below two thirds of the maximum, registers "
+    "when the maximum is below 99 %, memory possible at 25 % or more stalled, otherwise compute when stalled is "
+    "known. Stalled is the worst texture unit, not an average; a low value rules memory out, a "
+    "high value proves nothing. Busy is high in almost every pass and tells them apart poorly; no label follows "
+    "from it. max% is the register limit per SIMD from the followed waves; other limits are not counted. Own time "
+    "overlaps between passes and does not predict what a change is worth; waiting on textures can look like "
+    "compute, hot shows what waits."
 )
 
 
@@ -35,12 +40,21 @@ class SummaryOptions:
     isa_tool: str | None = None
 
 
-def probable_limit(mem_stalled: float | None, fill: float | None) -> str:
-    """The probable limit of a pass, in the order memory, too little work, compute, unknown."""
-    if mem_stalled is not None and mem_stalled >= _MEMORY_STALLED:
-        return "memory"
-    if fill is not None and fill < _LOW_FILL:
+def probable_limit(
+    mem_stalled: float | None, fill: float | None, max_fill: float | None
+) -> str:
+    """The probable limit of a pass, in the order too little work, registers, memory possible, compute, unknown."""
+    numerator, denominator = _TOO_LITTLE_SHARE
+    if (
+        fill is not None
+        and max_fill is not None
+        and fill * denominator < max_fill * numerator
+    ):
         return "too little work"
+    if max_fill is not None and max_fill < _REGISTER_LIMIT:
+        return "registers"
+    if mem_stalled is not None and mem_stalled >= _MEMORY_STALLED:
+        return "memory possible"
     if mem_stalled is not None:
         return "compute"
     return "unknown"
@@ -81,8 +95,9 @@ def summary_payload(session: CaptureSession, options: SummaryOptions | None = No
                 "name": row["name"],
                 "own_us": row["own_us"],
                 "fill": row["fill"],
+                "max_fill": row["max_fill"],
                 "mem_stalled": row["mem_stalled"],
-                "probable_limit": probable_limit(row["mem_stalled"], row["fill"]),
+                "probable_limit": probable_limit(row["mem_stalled"], row["fill"], row["max_fill"]),
                 "draws": draw_row.get("draws") if draw_row is not None else None,
                 "indices_median": draw_row.get("indices_median") if draw_row is not None else None,
             }
@@ -117,7 +132,9 @@ def render_summary(payload: dict[str, Any]) -> str:
         lines.append(f"draw figures unavailable: {payload['draws_note']}")
     if not payload["spm_available"]:
         lines.append(f"memory counters: {payload['spm_note']}")
-    header = f"{'pass':<46} {'us':>7} {'fill%':>6} {'stall%':>7} {'probable limit (estimate)':<27}"
+    header = (
+        f"{'pass':<46} {'us':>7} {'fill%':>6} {'max%':>6} {'stall%':>7} {'probable limit (estimate)':<27}"
+    )
     if payload["draws_available"]:
         header += f" {'draws':>6} {'median indices':>14}"
     lines.append(header)
@@ -126,7 +143,7 @@ def render_summary(payload: dict[str, Any]) -> str:
         indices_text = "-" if row["indices_median"] is None else f"{row['indices_median']:.1f}"
         line = (
             f"{_display_pass(row['name']):<46} {row['own_us']:7.1f} {_percent(row['fill']):>6} "
-            f"{_percent(row['mem_stalled']):>7} {row['probable_limit']:<27}"
+            f"{_percent(row['max_fill']):>6} {_percent(row['mem_stalled']):>7} {row['probable_limit']:<27}"
         )
         if payload["draws_available"]:
             line += f" {draws_text:>6} {indices_text:>14}"

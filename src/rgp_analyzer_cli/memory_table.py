@@ -28,6 +28,9 @@ _MEM_BUSY, _MEM_STALLED = pass_counters._RATIO_COUNTERS
 _MEMORY_NOTES = (
     "Ratios are sums over the samples of a pass (hits over requests; busy and stalled cycles over Gpu Busy "
     "Cycles), not averages of percentages.",
+    "Stalled is the worst texture unit, not an average; a low value rules memory out, a high value proves nothing.",
+    "Busy is high in almost every pass and tells them apart poorly; no label follows from it.",
+    "max% is the highest fill the registers allow per SIMD, from the followed waves; other limits are not counted.",
     "Local video memory is bytes per second over the sample length; the MB column is an estimate of that rate "
     "times the pass own time.",
     "Samples cover only part of each pass, and passes overlap; the MB column is not frame traffic.",
@@ -117,6 +120,7 @@ def memory_from_idle(idle_data: dict[str, Any], *, allow_missing_counters: bool 
                 "own_us": own_us,
                 "avg_waves": avg_waves,
                 "fill": fill,
+                "max_fill": row.get("max_fill"),
                 **_counter_figures(entry, own_us),
             }
         )
@@ -153,13 +157,14 @@ def render_memory(payload: dict[str, Any]) -> str:
         f"{Path(payload['file']).name}: {payload['window_us']:.2f} us submit window, {payload['capacity']} slots",
         *(f"- {note}" for note in payload["notes"]),
         "",
-        f"{'pass':<46} {'us':>7} {'fill%':>6} {'samples':>7} {'cover%':>6} {'L0':>6} {'L1':>6} {'L2':>6} "
-        f"{'busy':>6} {'stall':>6} {'GB/s':>7} {'MB':>7}",
+        f"{'pass':<46} {'us':>7} {'fill%':>6} {'max%':>6} {'samples':>7} {'cover%':>6} {'L0':>6} {'L1':>6} "
+        f"{'L2':>6} {'busy':>6} {'stall':>6} {'GB/s':>7} {'MB':>7}",
     ]
     for row in payload["passes"]:
         samples = "-" if row["samples"] is None else str(row["samples"])
         line = (
-            f"{_display_pass(row['name']):<46} {row['own_us']:7.1f} {_percent(row['fill']):>6} {samples:>7} "
+            f"{_display_pass(row['name']):<46} {row['own_us']:7.1f} {_percent(row['fill']):>6} "
+            f"{_percent(row['max_fill']):>6} {samples:>7} "
             f"{_percent(row['coverage']):>6} {_percent(row['l0_hit']):>6} {_percent(row['l1_hit']):>6} "
             f"{_percent(row['l2_hit']):>6} {_percent(row['mem_busy']):>6} {_percent(row['mem_stalled']):>6} "
             f"{_number(row['vram_gb_per_s'], '.0f'):>7} {_number(row['vram_mb_estimated'], '.1f'):>7}"
