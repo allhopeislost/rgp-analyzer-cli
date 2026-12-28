@@ -5,6 +5,7 @@ import json
 import sys
 from pathlib import Path
 
+from . import compare_passes, draws, memory_table, shader_lines, summary
 from .compare import compare_v1_v2
 from .hot import STAGES, HotError, hot_payload, render_hot
 from .idle import IdleError, idle_payload, render_idle
@@ -53,6 +54,16 @@ from .services import (
     trace_quality_payload,
     triage_payload,
 )
+
+
+#: Commands that bring their own parser and run function.
+_MODULE_COMMANDS = {
+    "compare-passes": compare_passes,
+    "draws": draws,
+    "memory": memory_table,
+    "summary": summary,
+    "lines": shader_lines,
+}
 
 
 def _json_output(payload: object) -> int:
@@ -273,12 +284,18 @@ def _build_parser() -> argparse.ArgumentParser:
     metrics_parser.add_argument("--format", choices=("report", "markdown"), default="report")
     metrics_parser.add_argument("--section-title", default="Metrics Reference")
 
+    for module in _MODULE_COMMANDS.values():
+        module.add_parser(subparsers)
+
     return parser
 
 
 def main() -> int:
     parser = _build_parser()
     args = parser.parse_args()
+
+    if args.command in _MODULE_COMMANDS:
+        return _MODULE_COMMANDS[args.command].run(args)
 
     if args.command == "compare-v1-v2":
         payload = compare_v1_v2(args.rgp_file)
